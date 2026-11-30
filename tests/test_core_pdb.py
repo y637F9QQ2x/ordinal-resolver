@@ -68,6 +68,13 @@ def test_read_pdb_and_matching():
     assert not pdb_matches(CodeView("x.pdb", OTHER_GUID, 3), info)
 
 
+@pytest.mark.parametrize("flags, is_code", [(0x0, False), (0x1, True), (0x2, True), (0x3, True), (0x4, False)])
+def test_read_pdb_code_flags(flags, is_code):
+    record = bytearray(public("_f@4", 1, 0x20))
+    struct.pack_into("<I", record, 4, flags)  # cvpsfCode (0x1) and cvpsfFunction (0x2) both mark code
+    assert read_pdb(build_pdb([bytes(record)])).publics == (PublicSymbol("_f@4", 0x1020, is_code),)
+
+
 def test_group_publics():
     publics = [PublicSymbol("_A@4", 0x10, True), PublicSymbol("_A@4", 0x10, True), PublicSymbol("_B", 0x10, True)]
     assert group_publics(publics, 0x14C) == {0x10: ["A", "B"]}

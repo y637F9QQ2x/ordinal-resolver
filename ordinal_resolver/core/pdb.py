@@ -226,7 +226,7 @@ def read_pdb(data: BytesLike) -> PdbInfo:
             if 1 <= segment <= len(sections):
                 rva = translate(sections[segment - 1] + offset)
                 if rva is not None:
-                    publics.append(PublicSymbol(name, rva, bool(flags & 1)))
+                    publics.append(PublicSymbol(name, rva, bool(flags & 0x3)))
         position += 2 + length
     return PdbInfo(guid, dbi_age, info_age, tuple(publics))
 
