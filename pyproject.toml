@@ -1,0 +1,18 @@
+[project]
+name = "ordinal-resolver"
+version = "1.0.0"
+description = "Binary Ninja helper: resolve PE ordinal imports to names and types"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Kazuma Matsumoto" }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["ordinal_resolver"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true

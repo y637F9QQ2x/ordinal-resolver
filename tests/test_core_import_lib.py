@@ -1,0 +1,224 @@
+"""COFF import libraries and module-definition files as ordinal sources (core.import_lib)."""
+
+import random
+
+import pytest
+
+from ordinal_resolver.core import import_lib
+from ordinal_resolver.core.errors import ParseError
+from ordinal_resolver.core.import_lib import (
+    def_table,
+    is_import_library,
+    iter_import_library,
+    ordinal_imports,
+    parse_def,
+    tables_from_import_library,
+    undecorate_c_name,
+)
+from pdb_synth import archive, member, short_import
+
+I386, AMD64, ARM64 = 0x14C, 0x8664, 0xAA64
+
+
+def sample_library():
+    return archive(
+        member(b"/", b"\0" * 4),  # first linker member (ignored)
+        member(b"//", b"ws2_32.dll/\n"),  # long-names member (ignored)
+        member(b"ws2_32.dll/", short_import(I386, "_send@16", "WS2_32.dll", 19, 0)),
+        member(b"ws2_32.dll/", short_import(I386, "_socket@12", "WS2_32.dll", 23, 0)),
+        member(b"ws2_32.dll/", short_import(I386, "_getaddrinfo@16", "WS2_32.dll", 7, 3)),  # by name
+        member(b"ws2_32.dll/", short_import(AMD64, "send", "WS2_32.dll", 19, 0)),
+        member(b"ws2_32.dll/", short_import(ARM64, "send", "WS2_32.dll", 19, 0)),
+        member(b"ws2_32.dll/", short_import(0xA641, "#send$exit_thunk", "WS2_32.dll", 19, 0)),  # ARM64EC: skipped
+        member(b"ws2_32.dll/", short_import(0xA641, "ec_only", "WS2_32.dll", 20, 0)),  # ARM64EC: skipped
+        member(b"winspool/", short_import(AMD64, "EnumPrinterDataW", "WINSPOOL.DRV", 125, 0)),
+        member(b"x.dll/", short_import(I386, "_send@16", "WS2_32.dll", 19, 0)),  # duplicate
+        member(b"x.dll/", short_import(I386, "_sendto@24", "WS2_32.dll", 19, 0)),  # second name: first wins
+        member(b"odd/", short_import(0x1234, "f", "ODD.dll", 1, 0)),  # unknown machine: skipped
+        member(b"anon/", short_import(I386, "_g", "ANON.dll", 2, 0, version=1)),  # anonymous object: skipped
+        member(b"obj.o/", b"\x4c\x01" + b"\0" * 19),  # a regular COFF object: ignored
+    )
+
+
+def test_tables_grouped_by_dll_and_architecture():
+    tables = tables_from_import_library(sample_library(), "import library x.lib")
+    summary = [(t.module, t.arch, t.as_dict(), t.source) for t in tables]
+    assert summary == [
+        ("winspool", "x64", {125: "EnumPrinterDataW"}, "import library x.lib"),
+        ("ws2_32", "arm64", {19: "send"}, "import library x.lib"),
+        ("ws2_32", "x64", {19: "send"}, "import library x.lib"),
+        ("ws2_32", "x86", {19: "send", 23: "socket"}, "import library x.lib"),
+    ]
+
+
+def test_ordinal_imports_lists_every_name():
+    assert ordinal_imports(sample_library())[I386] == {19: ["send", "sendto"], 23: ["socket"]}
+    entries = list(iter_import_library(sample_library()))
+    assert [e.name_type for e in entries].count(3) == 1 and all(e.dll for e in entries)
+
+
+def test_is_import_library():
+    assert is_import_library(archive()) and not is_import_library(b"MZ") and not is_import_library(b"")
+
+
+def test_empty_and_padded_archives():
+    assert list(iter_import_library(archive())) == []
+    assert list(iter_import_library(archive() + b"\n\n")) == []
+
+
+@pytest.mark.parametrize("data,message", [
+    (b"MZ" + b"\0" * 80, "not a COFF archive"),
+    (b"!<thin>\n" + b"\0" * 80, "thin archives"),
+    (b"!<ar", "not a COFF archive"),
+    (archive() + b"garbage", "truncated archive member header"),
+])
+def test_bad_archives(data, message):
+    with pytest.raises(ParseError, match=message):
+        list(iter_import_library(data))
+
+
+def test_bad_members():
+    broken = archive(member(b"a/", b"xx"))[:-2]  # body shorter than the declared size
+    with pytest.raises(ParseError):
+        list(iter_import_library(broken))
+    bad_header = bytearray(archive(member(b"a/", b"xx")))
+    bad_header[8 + 58:8 + 60] = b"!!"
+    with pytest.raises(ParseError, match="bad archive member header"):
+        list(iter_import_library(bytes(bad_header)))
+    bad_size = bytearray(archive(member(b"a/", b"xx")))
+    bad_size[8 + 48:8 + 58] = b"-5        "
+    with pytest.raises(ParseError, match="bad archive member size"):
+        list(iter_import_library(bytes(bad_size)))
+    empty_size = bytearray(archive(member(b"a/", b"xx")))
+    empty_size[8 + 48:8 + 58] = b"          "
+    with pytest.raises(ParseError, match="bad archive member size"):
+        list(iter_import_library(bytes(empty_size)))
+
+
+def test_bad_import_objects():
+    body = bytearray(short_import(I386, "_f", "F.dll", 1, 0))
+    body[12:16] = (999).to_bytes(4, "little")  # SizeOfData beyond the member
+    with pytest.raises(ParseError, match="run past"):
+        list(iter_import_library(archive(member(b"f/", bytes(body)))))
+    nameless = short_import(I386, "", "F.dll", 1, 0)
+    with pytest.raises(ParseError, match="lacks its symbol or DLL name"):
+        list(iter_import_library(archive(member(b"f/", nameless))))
+    long_name = short_import(I386, "x" * 5000, "F.dll", 1, 0)
+    with pytest.raises(ParseError, match="too long"):
+        list(iter_import_library(archive(member(b"f/", long_name))))
+
+
+def test_member_cap(monkeypatch):
+    monkeypatch.setattr(import_lib, "MAX_MEMBERS", 2)
+    with pytest.raises(ParseError, match="more than 2 members"):
+        list(iter_import_library(sample_library()))
+
+
+def test_low_level_errors_become_parse_errors(monkeypatch):
+    def explode(member, offset):
+        raise IndexError("boom")
+
+    monkeypatch.setattr(import_lib, "_short_import", explode)
+    with pytest.raises(ParseError, match="internal error"):
+        list(iter_import_library(sample_library()))
+
+
+def test_invalid_names_and_modules_are_skipped():
+    data = archive(member(b"a/", short_import(I386, "_bad\x01name", "A.dll", 1, 0)),
+                   member(b"b/", short_import(I386, "_ok", "\x01.dll", 2, 0)),
+                   member(b"c/", short_import(I386, "_fine", "C.dll", 3, 0)))
+    assert [(t.module, t.as_dict()) for t in tables_from_import_library(data)] == [("c", {3: "fine"})]
+
+
+@pytest.mark.parametrize("name,machine,expected", [
+    ("_send@16", I386, "send"), ("_strlen", I386, "strlen"), ("@FastCall@8", I386, "FastCall"),
+    ("@notfast", I386, "@notfast"), ("?Foo@@YAXXZ", I386, "?Foo@@YAXXZ"), ("plain", I386, "plain"),
+    ("_x64_keeps_underscore", AMD64, "_x64_keeps_underscore"), ("Vector@@16", AMD64, "Vector"),
+    ("_name@x", I386, "name@x"),
+])
+def test_undecorate(name, machine, expected):
+    assert undecorate_c_name(name, machine) == expected
+
+
+def test_fuzzed_libraries_raise_only_parse_errors():
+    rng = random.Random(7)
+    seed = sample_library()
+    for _ in range(1500):
+        data = bytearray(seed)
+        for _ in range(rng.randint(1, 5)):
+            position = rng.randrange(len(data))
+            choice = rng.random()
+            if choice < 0.6:
+                data[position] = rng.choice([0, 0x20, 0x30, 0x39, 0x60, 0x0A, 0xFF, rng.randrange(256)])
+            elif choice < 0.8:
+                del data[position:position + rng.randint(1, 30)]
+            else:
+                data[position:position] = bytes(rng.randrange(256) for _ in range(rng.randint(1, 10)))
+        try:
+            tables = tables_from_import_library(bytes(data))
+        except ParseError:
+            continue
+        assert all(t.module and t.arch for t in tables)
+
+
+# ------------------------------------------------------------------ module-definition files
+
+DEF = b"""; vendor SDK
+LIBRARY "Contoso.Widgets.dll" BASE=0x10000000
+DESCRIPTION 'widgets'
+EXPORTS
+    WidgetCreate        @1
+    WidgetDestroy @ 2 NONAME
+    WidgetAlias=WidgetCreate @3 PRIVATE
+    "Quoted Name" @4 DATA
+    Version @5
+    NoOrdinal
+    Forwarded = OTHER.Thing @6 NONAME
+    exported == internal @7
+STACKSIZE 0x1000
+"""
+
+
+def test_parse_def():
+    library, entries = parse_def(DEF)
+    assert library == "Contoso.Widgets.dll"
+    assert entries == {1: "WidgetCreate", 2: "WidgetDestroy", 3: "WidgetAlias", 4: "Quoted Name", 5: "Version",
+                       6: "Forwarded", 7: "exported"}
+    table = def_table(DEF, source="module-definition file widgets.def")
+    assert (table.module, table.arch, len(table)) == ("contoso.widgets", "any", 7)
+
+
+def test_def_variants():
+    assert parse_def(b"EXPORTS foo @3\n") == ("", {3: "foo"})
+    assert parse_def(b"\xef\xbb\xbfNAME app.exe\nEXPORTS\n\tbar\t@9\n") == ("app.exe", {9: "bar"})
+    assert parse_def(b"LIBRARY caf\xe9\nEXPORTS\n x @1\n")[0] == "caf\xe9"  # latin-1 fallback
+    assert parse_def(b"LIBRARY\nEXPORTS\n x @1\n") == ("", {1: "x"})
+    assert parse_def(b"LIBRARY a\nEXPORTS\n x @1\n x @1\n") == ("a", {1: "x"})  # repeated identically
+    assert parse_def(b"LIBRARY a\nSECTIONS\n .text READ\nEXPORTS\n x @1\n") == ("a", {1: "x"})
+    assert def_table(b"EXPORTS\n x @1\n", "fallback").module == "fallback"
+
+
+@pytest.mark.parametrize("text,message", [
+    (b"", "not a module-definition file"),
+    (b"hello world\n", "not a module-definition statement"),
+    (b"EXPORTS\n x @0\n", "outside 1..65535"),
+    (b"EXPORTS\n x @70000\n", "outside 1..65535"),
+    (b"EXPORTS\n x @1\n y @1\n", "exported twice"),
+    (b"EXPORTS\n x @1 WEIRD\n", "unknown export attribute"),
+    (b"EXPORTS\n @1\n", "malformed EXPORTS entry"),
+    (b'EXPORTS\n "\x01" @1\n', "invalid export name"),
+])
+def test_bad_def_files(text, message):
+    with pytest.raises(ParseError, match=message):
+        parse_def(text)
+
+
+def test_def_without_any_module_name():
+    with pytest.raises(ParseError, match="names no LIBRARY"):
+        def_table(b"EXPORTS\n x @1\n")
+
+
+def test_def_line_cap(monkeypatch):
+    monkeypatch.setattr(import_lib, "MAX_DEF_LINES", 3)
+    with pytest.raises(ParseError, match="more than 3 lines"):
+        parse_def(b"EXPORTS\n a @1\n b @2\n c @3\n")
