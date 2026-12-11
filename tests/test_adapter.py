@@ -475,6 +475,54 @@ def test_find_dll_listing_cap(tmp_path, monkeypatch):
     assert adapter.find_dll(str(tmp_path), "target") is None
 
 
+class _Listing:
+    """os.scandir stand-in that yields the real entries in a chosen order."""
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def __enter__(self):
+        return iter(self.entries)
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_find_dll_listing_does_not_depend_on_directory_order(tmp_path, monkeypatch, reverse):
+    for name in ("a.txt", "b.txt", "target.DLL"):
+        (tmp_path / name).write_bytes(b"x")
+    with os.scandir(str(tmp_path)) as listing:
+        entries = sorted(listing, key=lambda entry: entry.name.lower(), reverse=reverse)
+    monkeypatch.setattr(adapter.os, "scandir", lambda path: _Listing(entries))
+    monkeypatch.setattr(adapter.os.path, "isfile", lambda path: False)  # force the listing path
+    assert os.path.basename(adapter.find_dll(str(tmp_path), "target")) == "target.DLL"
+    for cap in (1, 2):
+        monkeypatch.setattr(adapter, "MAX_DIRECTORY_ENTRIES", cap)
+        assert adapter.find_dll(str(tmp_path), "target") is None
+    monkeypatch.setattr(adapter, "MAX_DIRECTORY_ENTRIES", 3)
+    assert os.path.basename(adapter.find_dll(str(tmp_path), "target")) == "target.DLL"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_find_dll_picks_case_variants_deterministically(tmp_path, monkeypatch, reverse):
+    names = ("Target.dll", "TARGET.DLL", "target.dll")
+    real_scandir = os.scandir
+    entries = []
+    # Case variants of one name can only coexist on a case-sensitive file
+    # system, so model the listing with one real file per variant.
+    for index, name in enumerate(names):
+        holder = tmp_path / f"variant{index}"
+        holder.mkdir()
+        (holder / name).write_bytes(b"x")
+        with real_scandir(str(holder)) as listing:
+            entries.extend(listing)
+    entries.sort(key=lambda entry: entry.name, reverse=reverse)
+    monkeypatch.setattr(adapter.os, "scandir", lambda path: _Listing(entries))
+    monkeypatch.setattr(adapter.os.path, "isfile", lambda path: False)  # force the listing path
+    assert os.path.basename(adapter.find_dll(str(tmp_path), "target")) == "TARGET.DLL"
+
+
 def test_iter_map_files(tmp_path, monkeypatch):
     for name in ("b.json.gz", "a.json", "notes.txt", "c.JSON"):
         (tmp_path / name).write_bytes(b"{}")

@@ -491,6 +491,8 @@ def find_dll(directory: str, module: str, file_names: Sequence[str] = ()) -> Opt
 
     The import's own file names (``file_names``, e.g. "WINSPOOL.DRV") are
     tried first, then ``<module>`` with every PE extension the loader accepts.
+    A case-insensitive match needs a directory listing, which is skipped for a
+    directory with more than ``MAX_DIRECTORY_ENTRIES`` entries.
     """
     if not module or not os.path.isdir(directory):
         return None
@@ -503,20 +505,26 @@ def find_dll(directory: str, module: str, file_names: Sequence[str] = ()) -> Opt
         direct = os.path.join(directory, name)
         if os.path.isfile(direct):
             return direct
-    found: Dict[str, str] = {}
+    # Directory iteration order is file-system dependent (alphabetical on NTFS,
+    # hash order on ext4), so the result must not depend on it: a directory
+    # larger than the cap is not scanned at all, and among case variants of
+    # one name (case-sensitive file systems) the smallest name wins.
+    found: Dict[str, Tuple[str, str]] = {}
     try:
         with os.scandir(directory) as entries:
             for index, entry in enumerate(entries):
                 if index >= MAX_DIRECTORY_ENTRIES:
-                    break
+                    return None
                 lowered = entry.name.lower()
-                if lowered in wanted and lowered not in found and entry.is_file():
-                    found[lowered] = entry.path
+                if lowered not in wanted or (lowered in found and found[lowered][0] <= entry.name):
+                    continue
+                if entry.is_file():
+                    found[lowered] = (entry.name, entry.path)
     except OSError:
         return None
     for name in wanted:
         if name in found:
-            return found[name]
+            return found[name][1]
     return None
 
 
