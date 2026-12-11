@@ -1,6 +1,6 @@
 [project]
 name = "ordinal-resolver"
-version = "1.0.0"
+version = "1.0.1"
 description = "Binary Ninja helper: resolve PE ordinal imports to names and types"
 requires-python = ">=3.10"
 license = { text = "MIT" }
