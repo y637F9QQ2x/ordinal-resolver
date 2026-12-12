@@ -12,14 +12,19 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.errors import ParseError
-from .core.ordinal_map import bundled_modules
 from .core.planner import FOLDED_MODES, FOLDED_REPORT
 from .core.report import count_imports, plan_markdown, plan_text, revert_markdown, revert_text
 
-__all__ = ["MENU", "SETTINGS", "SETTINGS_GROUP", "ResolveTask", "RevertTask", "read_options", "register"]
+__all__ = ["LEGACY_SETTINGS_GROUP", "MENU", "SETTINGS", "SETTINGS_GROUP", "ExportTask", "ResolveTask", "RevertTask",
+           "read_options", "register"]
 
 MENU = "Ordinal Resolver"
-SETTINGS_GROUP = "ordinalResolver"
+#: Settings live in one group named after the package: ``ordinal_resolver.<setting>``.
+SETTINGS_GROUP = "ordinal_resolver"
+#: The group of version 1.0.1 and earlier.  Every setting is registered with its old key as an alias (the
+#: settings schema property "aliases" lists deprecated keys), so values saved under ``ordinalResolver.<setting>``
+#: are read as ``ordinal_resolver.<setting>`` and nobody loses a setting on upgrade.
+LEGACY_SETTINGS_GROUP = "ordinalResolver"
 MAP_FILTER = "Ordinal maps (*.json.gz *.json)"
 DLL_FILTER = "PE images, import libraries and .def files (*.dll *.ocx *.drv *.cpl *.exe *.sys *.lib *.def)"
 PDB_FILTER = "Program databases (*.pdb)"
@@ -30,22 +35,7 @@ _REGISTERED = False
 _NOT_PER_VIEW = ["SettingsProjectScope", "SettingsResourceScope"]
 
 
-def _bundled_summary() -> str:
-    modules = bundled_modules()
-    named = [m for m in ("ws2_32", "oleaut32", "comctl32", "shlwapi", "wldap32", "msvbvm60", "mfc42", "mfc140u")
-             if m in modules]
-    return f"{len(modules)} DLLs, among them {', '.join(named)}" if modules else "none found"
-
-
 SETTINGS: Tuple[Tuple[str, dict], ...] = (
-    ("useBundledMaps", {
-        "title": "Use bundled maps",
-        "type": "boolean",
-        "default": True,
-        "description": ("Resolve with the maps bundled with Ordinal Resolver, built from Microsoft import libraries, "
-                        f"export tables and public symbols ({_bundled_summary()}; the README lists them all). "
-                        "Lowest precedence."),
-    }),
     ("mapPaths", {
         "title": "Extra ordinal maps",
         "type": "array",
@@ -53,7 +43,8 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "default": [],
         "description": ("Map files (.json / .json.gz, as written by 'Export Ordinal Map From DLL or Import "
                         "Library...'), import libraries (.lib), module-definition files (.def), or directories "
-                        "containing them. They take precedence over DLLs and the bundled maps."),
+                        "containing them. They take precedence over DLLs. No maps are bundled with Ordinal "
+                        "Resolver: add the import libraries of your Windows SDK here, for example."),
         "ignore": _NOT_PER_VIEW,
     }),
     ("dllSearchPaths", {
@@ -117,17 +108,18 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
             "Leave the placeholder and list the candidate names in the report and tag",
             "Rename after the first candidate and note the others in the comment (all candidates share the code)",
         ],
-        "description": ("Some MFC ordinals share their code with other exports (identical-code folding), so "
-                        "several names are equally right. Choose whether to report them or to pick the first."),
+        "description": ("A map exported from a DLL with its PDB can list several names for one ordinal when the "
+                        "linker folded identical code (common in MFC), so several names are equally right. Choose "
+                        "whether to report them or to pick the first."),
     }),
     ("renameMismatched", {
         "title": "Rename mismatched names",
         "type": "boolean",
         "default": False,
         "description": ("Imports by ordinal (as the file's import tables record them) that Binary Ninja already "
-                        "named from a type library of another DLL build are checked against the bundled maps and "
-                        "listed in the report when they disagree. Turn this on to rename them to the bundled name "
-                        "as well."),
+                        "named from a type library of another DLL build are checked against the maps, import "
+                        "libraries and .def files in 'Extra ordinal maps' and listed in the report when they "
+                        "disagree. Turn this on to rename them to the name in those maps as well."),
     }),
     ("autoResolve", {
         "title": "Resolve automatically",
@@ -151,11 +143,25 @@ def _key(name: str) -> str:
     return f"{SETTINGS_GROUP}.{name}"
 
 
+def _legacy_key(name: str) -> str:
+    return f"{LEGACY_SETTINGS_GROUP}.{name}"
+
+
+def _schema(name: str, props: dict) -> str:
+    """The JSON schema of one setting, with the key of version 1.0.1 and earlier as its alias (migration)."""
+    return json.dumps(dict(props, aliases=[_legacy_key(name)]))
+
+
 def _register_settings() -> None:
+    """Register the group and every setting; registering again changes nothing.
+
+    The old ``ordinalResolver`` group is not registered (it would show every
+    setting twice); its keys reach the new settings through the aliases.
+    """
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, MENU)
     for name, props in SETTINGS:
-        if not settings.register_setting(_key(name), json.dumps(props)) and not settings.contains(_key(name)):
+        if not settings.register_setting(_key(name), _schema(name, props)) and not settings.contains(_key(name)):
             adapter.log("warn", f"setting {_key(name)} could not be registered; its default is used")
 
 
@@ -188,7 +194,6 @@ def read_options(bv: Any = None) -> adapter.Options:
 
     folded = value("foldedOrdinals", "get_string")
     return adapter.Options(
-        use_bundled=bool(value("useBundledMaps", "get_bool")),
         map_paths=paths("mapPaths"),
         dll_search_paths=paths("dllSearchPaths"),
         apply_types=bool(value("applyTypes", "get_bool")),
@@ -288,7 +293,7 @@ class ResolveTask(bn.BackgroundTaskThread):
 
     def __init__(self, bv: Any, options: adapter.Options, *, dll_path: Optional[str] = None, dll_module: str = "",
                  allow_arch_mismatch: bool = False, dry_run: bool = False, offer_apply: bool = False,
-                 automatic: bool = False) -> None:
+                 automatic: bool = False, choose_module: bool = False) -> None:
         super().__init__(f"{MENU}: {'previewing' if dry_run else 'resolving'} ordinal imports", True)
         self.bv = bv
         self.options = options
@@ -298,6 +303,8 @@ class ResolveTask(bn.BackgroundTaskThread):
         self.dry_run = dry_run
         self.offer_apply = offer_apply
         self.automatic = automatic
+        #: The file in ``dll_path`` was just chosen: read it and ask about its architecture and module first.
+        self.choose_module = choose_module
         self.outcome: Optional[adapter.Outcome] = None
         self.report: Optional[str] = None
         self.follow_up: Optional["ResolveTask"] = None
@@ -307,6 +314,8 @@ class ResolveTask(bn.BackgroundTaskThread):
 
     def run(self) -> None:
         try:
+            if self.choose_module and not self._choose_module():
+                return
             self.outcome = adapter.resolve_view(
                 self.bv, self.options, dll_path=self.dll_path, dll_module=self.dll_module,
                 allow_arch_mismatch=self.allow_arch_mismatch, dry_run=self.dry_run,
@@ -316,6 +325,10 @@ class ResolveTask(bn.BackgroundTaskThread):
             return
         finally:
             adapter.end_work(self.bv)
+        if self.outcome.cancelled:
+            adapter.log("info", f"{'preview' if self.dry_run else 'resolve'} cancelled before the rename step; "
+                                f"nothing was changed")
+            return
         self._log(self.outcome)
         plan = self.outcome.plan
         if self._wants_report():
@@ -328,6 +341,45 @@ class ResolveTask(bn.BackgroundTaskThread):
                 self.follow_up = _start(ResolveTask(self.bv, self.options, dll_path=self.dll_path,
                                                     dll_module=self.dll_module,
                                                     allow_arch_mismatch=self.allow_arch_mismatch), "resolving")
+
+    def _choose_module(self) -> bool:
+        """For the file chosen in "Resolve Ordinal Imports Using DLL...": check its architecture and which
+        imported module it stands for, asking in the UI.  False when it cannot be used or the user said no.
+
+        Runs in the task, not on the UI thread: it reads the chosen file and the view's import tables.
+        """
+        path = os.fspath(self.dll_path or "")
+        name = os.path.basename(path)
+        try:
+            provides, source_arch = adapter.probe_source(path)
+        except (OSError, ParseError) as exc:
+            _tell(f"Cannot use {name}:\n{exc}", bn.MessageBoxIcon.ErrorIcon)
+            return False
+        arch = adapter.view_arch(self.bv)
+        if source_arch and arch and source_arch != arch:
+            if not _ui():
+                adapter.log("warn", f"{path} is {source_arch} but the view is {arch}; it is not used")
+            elif _ask(f"{name} is a {source_arch} DLL, but this view is {arch}.\n\nNamed exports are numbered "
+                      f"differently on each architecture, so names taken from it may be wrong.\n\nUse it anyway?",
+                      bn.MessageBoxIcon.WarningIcon):
+                self.allow_arch_mismatch = True
+            else:
+                return False
+        imported = adapter.placeholder_modules(self.bv)
+        if imported and not set(provides) & set(imported):
+            if _ui():
+                choices = imported + ["None: use it as it is"]
+                index = bn.get_choice_input(f"{name} provides {'/'.join(provides) or 'no module name'}, which "
+                                            f"this view does not import by ordinal. Which imported module does it "
+                                            f"stand for?", MENU, choices)
+                if index is None:
+                    return False
+                if 0 <= index < len(imported):
+                    self.dll_module = imported[index]
+            else:
+                adapter.log("warn", f"{path} provides {'/'.join(provides)}, which this view does not import by "
+                                    f"ordinal")
+        return True
 
     def _wants_report(self) -> bool:
         """A preview always reports; a resolve when 'Show report' is on.  An automatic resolve reports only
@@ -428,44 +480,12 @@ def preview_command(bv: Any) -> Optional[ResolveTask]:
 
 
 def resolve_with_dll_command(bv: Any) -> Optional[ResolveTask]:
+    """Ask for the file on the UI thread; reading it and the view's import tables happens in the task."""
     path = bn.get_open_filename_input("DLL, import library or .def file whose ordinals name the imports",
                                       DLL_FILTER)
     if not path:
         return None
-    path = os.fspath(path)
-    name = os.path.basename(path)
-    try:
-        provides, source_arch = adapter.probe_source(path)
-    except (OSError, ParseError) as exc:
-        _tell(f"Cannot use {name}:\n{exc}", bn.MessageBoxIcon.ErrorIcon)
-        return None
-    arch = adapter.view_arch(bv)
-    allow = False
-    if source_arch and arch and source_arch != arch:
-        if not _ui():
-            adapter.log("warn", f"{path} is {source_arch} but the view is {arch}; it is not used")
-        elif _ask(f"{name} is a {source_arch} DLL, but this view is {arch}.\n\nNamed exports are numbered "
-                  f"differently on each architecture, so names taken from it may be wrong.\n\nUse it anyway?",
-                  bn.MessageBoxIcon.WarningIcon):
-            allow = True
-        else:
-            return None
-    module = ""
-    imported = adapter.placeholder_modules(bv)
-    if imported and not set(provides) & set(imported):
-        if _ui():
-            choices = imported + ["None: use it as it is"]
-            index = bn.get_choice_input(f"{name} provides {'/'.join(provides) or 'no module name'}, which this "
-                                        f"view does not import by ordinal. Which imported module does it stand for?",
-                                        MENU, choices)
-            if index is None:
-                return None
-            if 0 <= index < len(imported):
-                module = imported[index]
-        else:
-            adapter.log("warn", f"{path} provides {'/'.join(provides)}, which this view does not import by ordinal")
-    return _start(ResolveTask(bv, read_options(bv), dll_path=path, dll_module=module, allow_arch_mismatch=allow),
-                  "resolving")
+    return _start(ResolveTask(bv, read_options(bv), dll_path=os.fspath(path), choose_module=True), "resolving")
 
 
 def revert_command(bv: Any) -> Optional[RevertTask]:
@@ -510,12 +530,38 @@ def _export_message(summary: adapter.ExportSummary) -> Tuple[str, Any]:
     return text, bn.MessageBoxIcon.InformationIcon
 
 
-def export_map_command(bv: Any) -> Optional[adapter.ExportSummary]:
+class ExportTask(bn.BackgroundTaskThread):
+    """Export an ordinal map from a chosen DLL, import library or .def file in the background.
+
+    Reading the file (and the PDB next to a DLL) and writing the map happen
+    here, not on the UI thread; ``summary`` holds what was written.
+    """
+
+    def __init__(self, source: str) -> None:
+        super().__init__(f"{MENU}: exporting an ordinal map", False)
+        self.source = source
+        self.summary: Optional[adapter.ExportSummary] = None
+
+    def run(self) -> None:
+        try:
+            self.summary = _export(self.source)
+        except Exception:  # noqa: BLE001 - report instead of dying silently in a worker thread
+            _failed("exporting an ordinal map")
+
+
+def export_map_command(bv: Any) -> Optional[ExportTask]:
+    """Ask for the source file on the UI thread; everything else happens in an :class:`ExportTask`."""
     source = bn.get_open_filename_input("DLL, import library or .def file to export an ordinal map from",
                                         DLL_FILTER)
     if not source:
         return None
-    source = os.fspath(source)
+    task = ExportTask(os.fspath(source))
+    task.start()
+    return task
+
+
+def _export(source: str) -> Optional[adapter.ExportSummary]:
+    """The body of :class:`ExportTask`: PDB lookup and question, save dialog, export and the closing message."""
     name = os.path.basename(source)
     pdb: Optional[str] = None
     unnamed, codeview, found = adapter.dll_pdb_status(source)
@@ -565,7 +611,7 @@ def _on_initial_analysis(bv: Any) -> None:
 
 _COMMANDS: List[Tuple[str, str, Callable[..., Any], Callable[..., bool]]] = [
     ("Resolve Ordinal Imports",
-     "Rename Ordinal_<dll>_<n> imports using the configured and bundled ordinal maps (one undo step)",
+     "Rename Ordinal_<dll>_<n> imports using the configured ordinal maps, import libraries and DLLs (one undo step)",
      resolve_command, _can_run),
     ("Resolve Ordinal Imports Using DLL...",
      "Rename ordinal imports using a DLL, import library or .def file you choose, ahead of the configured maps",

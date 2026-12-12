@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import Any
 
 __all__ = [
@@ -28,7 +29,7 @@ ARCH_KEYS = ("any", "x86", "x64", "arm64", "arm")
 PE_EXTENSIONS = (".dll", ".ocx", ".drv", ".sys", ".exe", ".cpl", ".efi", ".scr", ".ax", ".acm", ".tsp")
 _PE_EXTENSIONS = PE_EXTENSIONS
 
-_ARCH_ALIASES = {
+_ARCH_ALIASES = MappingProxyType({
     "any": "any",
     "x86": "x86",
     "i386": "x86",
@@ -51,7 +52,7 @@ _ARCH_ALIASES = {
     "armnt": "arm",
     "thumb": "arm",
     "thumb2": "arm",
-}
+})
 
 
 def normalize_module_name(name: Any) -> str:

@@ -8,19 +8,38 @@ import pytest
 
 from ordinal_resolver import bn_adapter as adapter
 from ordinal_resolver.core.errors import ParseError
-from ordinal_resolver.core.ordinal_map import MapDocument, MapTable, load_map_file, save_map_file
+from ordinal_resolver.core.ordinal_map import MapDocument, MapTable
 from ordinal_resolver.core.planner import REASON_FOLDED
 from ordinal_resolver.core.report import COMMENT_PREFIX
-from pdb_synth import GUID, build_pdb, public
+from ordinal_resolver.map_files import load_map_file, save_map_file
+from pdb_synth import GUID, archive, build_pdb, member, public, short_import
 from pe_synth import TEXT_RVA, Export, build_pe, named
 from fake_views import BASE, EXTERN, IAT, SOCKET_TYPE, make_view
 from pe_synth import Slot, build_importer
+from sample_maps import options
+from sample_maps import path as sample_map
 
 MFC = "?AfxWinInit@@YGHPAUHINSTANCE__@@0PADH@Z"
 
 
+def state_part(bv, part):
+    """One part ("renames", "tags", "type_libraries") of the versioned per-view state."""
+    state = json.loads(bv.query_metadata(adapter.STATE_KEY))
+    assert (state["format"], state["version"]) == (adapter.STATE_FORMAT, adapter.STATE_VERSION)
+    return state[part]
+
+
 def records(bv):
-    return json.loads(bv.query_metadata(adapter.METADATA_KEY))
+    return state_part(bv, "renames")
+
+
+def legacy_view(bv, **parts):
+    """Turn ``bv`` into a database written by an earlier build: the parts under their own keys, no state key."""
+    bv.remove_metadata(adapter.STATE_KEY)
+    keys = {"renames": adapter.METADATA_KEY, "tags": adapter.TAGS_KEY, "type_libraries": adapter.LIBRARIES_KEY}
+    for part, value in parts.items():
+        bv.store_metadata(keys[part], value if isinstance(value, str) else json.dumps(value))
+    return bv
 
 
 # ------------------------------------------------------------------ types for mangled names
@@ -28,7 +47,7 @@ def records(bv):
 
 def test_mangled_imports_get_their_demangled_type():
     bv = make_view(imports=(("MFC42.DLL", 1575),))
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.typed == 2
     iat, extern = bv.get_data_var_at(IAT), bv.get_data_var_at(EXTERN)
     assert isinstance(iat.type, bn.PointerType) and str(iat.type.target) == "void __thiscall(void)"
@@ -39,13 +58,13 @@ def test_mangled_imports_get_their_demangled_type():
 
 def test_demangled_types_can_be_turned_off():
     bv = make_view(imports=(("MFC42.DLL", 1575),))
-    assert adapter.resolve_view(bv, adapter.Options(demangled_types=False)).applied.typed == 0
+    assert adapter.resolve_view(bv, options(demangled_types=False)).applied.typed == 0
 
 
 def test_prefixed_mangled_names_are_demangled_without_the_prefix():
     bv = make_view(imports=(("MFC42.DLL", 1575),))
     bv.add_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x401200, "j_Ordinal_MFC42_1575"))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     thunk = bv.get_symbol_at(0x401200)
     assert thunk.raw_name == "j_" + MFC and thunk.short_name == "j_AfxWinInit" and thunk.full_name == "j_AfxWinInit()"
 
@@ -56,7 +75,7 @@ def test_prefixed_names_that_do_not_demangle_stay_raw(monkeypatch):
     monkeypatch.setattr(demangle, "demangle_ms", lambda target, name, options=False: (None, name))
     bv = make_view(imports=())
     bv.add_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x401200, "j_Ordinal_MFC42_1575"))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     thunk = bv.get_symbol_at(0x401200)
     assert thunk.short_name == thunk.raw_name == "j_" + MFC
 
@@ -68,7 +87,7 @@ def test_type_library_from_an_api_returning_a_pair(monkeypatch):
     library = bn.TypeLibrary("ws2_32.dll", {"socket": SOCKET_TYPE})
     bv = make_view(imports=(("WS2_32.dll", 23),), type_libraries=[])
     monkeypatch.setattr(bv, "import_library_object", lambda name, lib=None: (library, SOCKET_TYPE))
-    assert adapter.resolve_view(bv, adapter.Options()).applied.typed == 2
+    assert adapter.resolve_view(bv, options()).applied.typed == 2
     assert bv.lookup_imported_object_library(IAT) == (library, "socket")
     monkeypatch.setattr(bv, "import_library_object", lambda name, lib=None: (library, None))
     assert adapter._import_object(bv, "socket", None) == (None, None)
@@ -81,7 +100,7 @@ def test_platform_type_library_is_attached_when_it_defines_the_name():
     unrelated = bn.TypeLibrary("ws2_32", {"other": SOCKET_TYPE})
     bv = make_view(imports=(("WS2_32.dll", 23),), type_libraries=[])
     bv.platform.type_libraries = [library, unrelated]
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.typed == 2 and bv.type_libraries == [library]
     assert bv.lookup_imported_object_library(IAT)[0] is library
     assert records(bv)[0]["type"]["from"] == "type library ws2_32.dll"
@@ -91,33 +110,37 @@ def test_attached_platform_libraries_are_recorded_and_reported_by_revert():
     library = bn.TypeLibrary("ws2_32.dll", {"socket": SOCKET_TYPE})
     bv = make_view(imports=(("WS2_32.dll", 23), ("WS2_32.dll", 19)), type_libraries=[])
     bv.platform.type_libraries = [library]
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.attached_libraries == ["ws2_32.dll"]  # once, although it typed two imports
-    assert json.loads(bv.query_metadata(adapter.LIBRARIES_KEY)) == ["ws2_32.dll"]
+    assert state_part(bv, "type_libraries") == ["ws2_32.dll"]
     result = adapter.revert(bv)
     # Binary Ninja 6.0 has no call to detach a type library: Revert says so instead of claiming a full undo.
     assert result.libraries_kept == ["ws2_32.dll"] and bv.type_libraries == [library]
-    with pytest.raises(KeyError):
-        bv.query_metadata(adapter.LIBRARIES_KEY)
+    for key in (adapter.STATE_KEY, adapter.LIBRARIES_KEY):
+        with pytest.raises(KeyError):
+            bv.query_metadata(key)
     assert adapter.revert(bv).libraries_kept == []
 
 
 def test_attached_libraries_accumulate_and_only_attached_ones_are_reported():
     bv = make_view(imports=(("WS2_32.dll", 23),), type_libraries=[])
     bv.platform.type_libraries = [bn.TypeLibrary("ws2_32.dll", {"socket": SOCKET_TYPE})]
-    bv.store_metadata(adapter.LIBRARIES_KEY, json.dumps(["mfc42.dll", 7, ""]))
-    adapter.resolve_view(bv, adapter.Options())
-    assert json.loads(bv.query_metadata(adapter.LIBRARIES_KEY)) == ["mfc42.dll", "ws2_32.dll"]
+    legacy_view(bv, type_libraries=["mfc42.dll", 7, ""])  # recorded by an earlier build
+    adapter.resolve_view(bv, options())
+    assert state_part(bv, "type_libraries") == ["mfc42.dll", "ws2_32.dll"]
     assert adapter.revert(bv).libraries_kept == ["ws2_32.dll"]  # mfc42.dll is no longer attached
     already = make_view(imports=(("WS2_32.dll", 23),))  # its library was attached by the loader: not ours
-    assert adapter.resolve_view(already, adapter.Options()).applied.attached_libraries == []
+    assert adapter.resolve_view(already, options()).applied.attached_libraries == []
+    assert state_part(already, "type_libraries") == []
     with pytest.raises(KeyError):
         already.query_metadata(adapter.LIBRARIES_KEY)
 
 
 def test_libraries_alone_are_still_reported_by_revert():
     bv = make_view()
-    bv.store_metadata(adapter.LIBRARIES_KEY, json.dumps(["ws2_32.dll"]))
+    legacy_view(bv, type_libraries=["ws2_32.dll"])
+    assert adapter.revert(bv).libraries_kept == ["ws2_32.dll"]
+    adapter._store_state(bv, type_libraries=["ws2_32.dll"])
     assert adapter.revert(bv).libraries_kept == ["ws2_32.dll"]
 
     class Closed:
@@ -137,7 +160,7 @@ def test_platform_libraries_that_fail_are_skipped(monkeypatch):
         raise RuntimeError("library locked")
 
     monkeypatch.setattr(bv, "add_type_library", refuse)
-    assert adapter.resolve_view(bv, adapter.Options()).applied.typed == 0
+    assert adapter.resolve_view(bv, options()).applied.typed == 0
     assert any("could not attach type library ws2_32.dll: library locked" in t for _l, t, _g in bn.LOG)
 
     def broken_lookup(name):
@@ -179,7 +202,7 @@ def test_revert_puts_the_loaders_data_variable_back():
     bv = make_view(imports=(("WS2_32.dll", 23),))
     original = bn.Type("void*")
     bv.define_data_var(IAT, original)
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     assert not bv.get_data_var_at(IAT).auto_discovered
     record = [r for r in records(bv) if r["address"] == IAT][0]
     assert record["type"]["previous"] == "void*"
@@ -192,7 +215,7 @@ def test_revert_puts_the_loaders_data_variable_back():
 def test_revert_re_creates_types_from_their_text_in_a_new_session():
     bv = make_view(imports=(("WS2_32.dll", 23),))
     bv.define_data_var(IAT, bn.Type("void*"))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     adapter._PREVIOUS_TYPES.clear()  # as after reopening the database
     adapter.revert(bv)
     assert str(bv.get_data_var_at(IAT).type) == "void*" and bv.get_data_var_at(IAT).auto_discovered
@@ -201,7 +224,7 @@ def test_revert_re_creates_types_from_their_text_in_a_new_session():
 def test_revert_reports_types_it_cannot_re_create():
     bv = make_view(imports=(("WS2_32.dll", 23),))
     bv.define_data_var(IAT, bn.Type("<unparseable> thing"))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     adapter._PREVIOUS_TYPES.clear()
     result = adapter.revert(bv)
     assert any("could not re-create the original type '<unparseable> thing'" in e for e in result.errors)
@@ -210,7 +233,7 @@ def test_revert_reports_types_it_cannot_re_create():
 
 def test_revert_keeps_types_the_user_changed_afterwards():
     bv = make_view(imports=(("WS2_32.dll", 23),))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     bv.define_user_data_var(IAT, bn.Type("my_type*"))
     result = adapter.revert(bv)
     assert str(bv.get_data_var_at(IAT).type) == "my_type*" and result.types_kept == 1 and result.types_restored == 1
@@ -218,13 +241,13 @@ def test_revert_keeps_types_the_user_changed_afterwards():
 
 def test_revert_handles_types_that_are_already_gone_and_old_records():
     bv = make_view(imports=(("WS2_32.dll", 23),))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     bv.undefine_user_data_var(IAT)
     assert adapter.revert(bv).types_restored == 1  # only the extern variable was still there
     legacy = make_view(imports=(("WS2_32.dll", 23),))
-    adapter.resolve_view(legacy, adapter.Options())
+    adapter.resolve_view(legacy, options())
     old_style = [{k: v for k, v in r.items() if k not in ("type", "source")} for r in records(legacy)]
-    legacy.store_metadata(adapter.METADATA_KEY, json.dumps(old_style))  # no type details: earlier builds
+    legacy_view(legacy, renames=old_style)  # no type details, under the key of earlier builds
     legacy.define_data_var(EXTERN, bn.Type("int"))  # an auto variable is never removed
     result = adapter.revert(legacy)
     assert result.restored == 2 and result.types_restored == 1 and legacy.get_data_var_at(IAT) is None
@@ -257,12 +280,12 @@ def test_previous_type_cache_is_bounded(monkeypatch):
 
 def test_records_are_replaced_not_duplicated():
     bv = make_view()
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     for symbol in [s for s in list(bv._user_symbols.values())]:
         bv.undefine_user_symbol(symbol)  # an undo that left the metadata behind
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.renamed == 6 and len(records(bv)) == 6 and outcome.already_renamed == 0
-    rerun = adapter.resolve_view(bv, adapter.Options())
+    rerun = adapter.resolve_view(bv, options())
     assert rerun.already_renamed == 6 and rerun.applied.renamed == 0
     assert adapter.count_records(bv) == 6 and adapter.revertible(bv) == (6, 1)
 
@@ -270,9 +293,9 @@ def test_records_are_replaced_not_duplicated():
 def test_a_rerun_over_a_still_typed_slot_keeps_the_original_type_record():
     bv = make_view(imports=(("WS2_32.dll", 23),))
     bv.define_data_var(IAT, bn.Type("void*"))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     bv.undefine_user_symbol(bv.get_symbol_at(IAT, "WS2_32"))  # the name is gone, our type is not
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     record = [r for r in records(bv) if r["address"] == IAT][0]
     assert record["type"]["previous"] == "void*"
     adapter.revert(bv)
@@ -293,7 +316,7 @@ def with_location(bv, key="symbol"):
 def test_external_location_is_created_for_the_renamed_symbol():
     bv = make_view(imports=(("WS2_32.dll", 23),))
     library = with_location(bv)
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.relinked == 1
     location = bv.get_external_location(bv.get_symbol_at(EXTERN))
     assert location.target_symbol == "socket" and location.library is library
@@ -310,7 +333,7 @@ def test_external_location_is_created_for_the_renamed_symbol():
 def test_external_location_keyed_by_address_is_updated_in_place():
     bv = make_view(imports=(("WS2_32.dll", 23),))
     with_location(bv, key="address")
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     assert bv.get_external_location(bv.get_symbol_at(EXTERN)).target_symbol == "socket"
     assert [r for r in records(bv) if r["kind"] == "ExternalSymbol"][0]["location"]["mode"] == "updated"
     adapter.revert(bv)
@@ -321,7 +344,7 @@ def test_external_location_with_only_a_target_address():
     bv = make_view(imports=(("WS2_32.dll", 23),))
     library = bv.add_external_library("WS2_32.dll")
     bv.add_external_location(bv.get_symbol_at(EXTERN), library, None, 0x1234, True)
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     location = bv.get_external_location(bv.get_symbol_at(EXTERN))
     assert location.target_symbol == "socket" and location.target_address == 0x1234
     assert [r for r in records(bv) if r["kind"] == "ExternalSymbol"][0]["location"]["target"] is None
@@ -335,7 +358,7 @@ def test_external_location_failures_are_logged(monkeypatch):
         raise RuntimeError("links are read-only")
 
     monkeypatch.setattr(bv, "add_external_location", refuse)
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.relinked == 0 and outcome.applied.renamed == 2
     assert any("could not update the external location" in t for _l, t, _g in bn.LOG)
 
@@ -392,14 +415,14 @@ def test_external_locations_name_the_library_of_extern_symbols():
 
 def test_unresolved_imports_are_tagged_and_retagged():
     bv = make_view()
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.tagged == 1
     (tag,) = bv.get_tags_at(IAT + 12)
     assert tag.type.name == adapter.TAG_TYPE and tag.type.icon == adapter.TAG_ICON
     assert tag.data.startswith("ws2_32!#77: the maps know ") and tag.data.endswith("but not #77")
-    assert json.loads(bv.query_metadata(adapter.TAGS_KEY)) == [IAT + 12]
+    assert state_part(bv, "tags") == [IAT + 12]
     assert bv.analysis_updates == 1
-    adapter.resolve_view(bv, adapter.Options())  # still unresolved: the tag is replaced, not duplicated
+    adapter.resolve_view(bv, options())  # still unresolved: the tag is replaced, not duplicated
     assert len(bv.get_tags_at(IAT + 12)) == 1
 
 
@@ -407,10 +430,10 @@ def test_a_rerun_with_nothing_new_leaves_the_view_untouched():
     # Reopening a database with autoResolve on: nothing to rename and the tags are right, so no undo step,
     # no metadata write (the database stays unmodified) and no analysis update.
     bv = make_view(imports=(("WS2_32.dll", 77),))
-    first = adapter.resolve_view(bv, adapter.Options())
+    first = adapter.resolve_view(bv, options())
     assert first.applied.retagged and first.applied.tagged == 1 and bv.undo_groups == 1
     mutations, analysis = len(bv.mutations), bv.analysis_updates
-    again = adapter.resolve_view(bv, adapter.Options())
+    again = adapter.resolve_view(bv, options())
     assert again.applied.tagged == 1 and not again.applied.retagged and again.applied.renamed == 0
     assert (len(bv.mutations), bv.undo_groups, bv.analysis_updates) == (mutations, 1, analysis)
     assert len(bv.get_tags_at(IAT)) == 1
@@ -418,21 +441,21 @@ def test_a_rerun_with_nothing_new_leaves_the_view_untouched():
 
 def test_renames_keep_tags_that_are_already_right():
     bv = make_view()
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     for address in (IAT, EXTERN):  # the user removes the names of WS2_32 #23 by hand
         bv.undefine_user_symbol(bv.get_symbol_at(address))
     assert bv.get_symbol_at(IAT).raw_name == "Ordinal_WS2_32_23"
     tag_writes = [m for m in bv.mutations if m[0] in ("add_tag", "remove_tags", "store_metadata")]
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.renamed == 2 and outcome.applied.tagged == 1 and not outcome.applied.retagged
     writes = [m for m in bv.mutations if m[0] in ("add_tag", "remove_tags", "store_metadata")]
-    assert writes == tag_writes + [("store_metadata", adapter.METADATA_KEY)]  # the records only
+    assert writes == tag_writes + [("store_metadata", adapter.STATE_KEY)]  # the records only
 
 
 @pytest.mark.parametrize("change", ["text", "removed", "extra", "unreadable"])
 def test_tags_that_changed_are_rewritten(change, monkeypatch):
     bv = make_view(imports=(("WS2_32.dll", 77),))
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     if change == "text":
         bv.get_tags_at(IAT)[0].data = "edited by hand"
     elif change == "removed":
@@ -444,7 +467,7 @@ def test_tags_that_changed_are_rewritten(change, monkeypatch):
             raise RuntimeError("tags unavailable")
 
         monkeypatch.setattr(bv, "get_tags_at", explode)
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.retagged and outcome.applied.tagged == 1
     if change != "unreadable":
         (tag,) = bv.get_tags_at(IAT)
@@ -453,32 +476,34 @@ def test_tags_that_changed_are_rewritten(change, monkeypatch):
 
 def test_tags_disappear_once_the_import_is_resolved(tmp_path):
     bv = make_view()
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     path = tmp_path / "map.json"
     save_map_file(path, MapDocument.create([MapTable.create("ws2_32", "any", {77: "WSAFromMap"})]))
     outcome = adapter.resolve_view(bv, adapter.Options(map_paths=(str(path),)))
     assert outcome.applied.tagged == 0 and bv.get_tags_at(IAT + 12) == []
+    assert state_part(bv, "tags") == [] and adapter._load_tag_addresses(bv) == []
     with pytest.raises(KeyError):
         bv.query_metadata(adapter.TAGS_KEY)
 
 
 def test_tags_can_be_turned_off_but_stale_ones_still_go():
     bv = make_view()
-    adapter.resolve_view(bv, adapter.Options())
-    adapter.resolve_view(bv, adapter.Options(add_tags=False))
+    adapter.resolve_view(bv, options())
+    adapter.resolve_view(bv, options(add_tags=False))
     assert bv.get_tags_at(IAT + 12) == []
     fresh = make_view()
-    assert adapter.resolve_view(fresh, adapter.Options(add_tags=False)).applied.tagged == 0
+    assert adapter.resolve_view(fresh, options(add_tags=False)).applied.tagged == 0
     assert fresh.get_tags_at(IAT + 12) == []
 
 
 def test_revert_removes_tags():
     bv = make_view()
-    adapter.resolve_view(bv, adapter.Options())
+    adapter.resolve_view(bv, options())
     result = adapter.revert(bv)
     assert result.tags_removed == 1 and bv.get_tags_at(IAT + 12) == []
-    with pytest.raises(KeyError):
-        bv.query_metadata(adapter.TAGS_KEY)
+    for key in (adapter.STATE_KEY, adapter.TAGS_KEY):
+        with pytest.raises(KeyError):
+            bv.query_metadata(key)
 
 
 def test_tag_failures_are_reported(monkeypatch):
@@ -488,9 +513,11 @@ def test_tag_failures_are_reported(monkeypatch):
         raise RuntimeError("tags locked")
 
     monkeypatch.setattr(bv, "add_tag", refuse)
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.tagged == 0 and any("tags locked" in e for e in outcome.applied.errors)
-    bv.store_metadata(adapter.TAGS_KEY, json.dumps([IAT, True, -1, "x"]))
+    adapter._store_state(bv, tags=[IAT, True, -1, "x"])
+    assert adapter._load_tag_addresses(bv) == [IAT]
+    legacy_view(bv, tags=[IAT, True, -1, "x"])
     assert adapter._load_tag_addresses(bv) == [IAT]
     monkeypatch.setattr(bv, "remove_user_data_tags_of_type", refuse)
     errors = []
@@ -513,14 +540,14 @@ def test_tag_type_creation_failures_and_missing_api(monkeypatch):
     bv.create_tag_type  # noqa: B018 - the existing type is reused below
     other = make_view()
     other.create_tag_type(adapter.TAG_TYPE, "x")
-    adapter.resolve_view(other, adapter.Options())
+    adapter.resolve_view(other, options())
     assert other.get_tag_type(adapter.TAG_TYPE).icon == "x"
 
 
 def test_imports_without_an_address_are_not_tagged():
     bv = make_view(imports=())
     bv.add_auto_symbol(bn.Symbol(bn.SymbolType.ExternalSymbol, 0, "Ordinal_WS2_32_77", ordinal=77))
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     assert outcome.applied.tagged == 0 and len(outcome.plan.unresolved) == 1
 
 
@@ -539,17 +566,32 @@ def by_ordinal_view(name, ordinal, size=4, *, slot=None, namespace="WS2_32", sym
 
 def test_names_from_another_dll_build_are_listed():
     bv = by_ordinal_view("WSAStartupFromOtherBuild", 115)
-    outcome = adapter.resolve_view(bv, adapter.Options())
+    outcome = adapter.resolve_view(bv, options())
     (mismatch,) = outcome.plan.mismatches
-    assert (mismatch.name, mismatch.expected, mismatch.origin) == ("WSAStartupFromOtherBuild", "WSAStartup", "bundled")
+    assert (mismatch.name, mismatch.expected, mismatch.origin) == ("WSAStartupFromOtherBuild", "WSAStartup",
+                                                                   sample_map())
     assert bv.get_symbol_at(IAT).raw_name == "WSAStartupFromOtherBuild"
+
+
+def test_names_are_checked_only_against_the_configured_maps(tmp_path):
+    bv = by_ordinal_view("WSAStartupFromOtherBuild", 115)
+    outcome = adapter.resolve_view(bv, adapter.Options(rename_mismatched=True))
+    assert outcome.plan.mismatches == () and outcome.sources.verify is None  # nothing configured: nothing to check
+    assert bv.get_symbol_at(IAT).raw_name == "WSAStartupFromOtherBuild"
+    lib = tmp_path / "ws2_32.lib"
+    lib.write_bytes(archive(member(b"w/", short_import(0x14C, "_WSAStartup@8", "WS2_32.dll", 115, 0))))
+    (mismatch,) = adapter.resolve_view(bv, adapter.Options(map_paths=(str(lib),))).plan.mismatches
+    assert (mismatch.expected, mismatch.origin) == ("WSAStartup", str(lib))
+    # The first configured source wins, as it does for placeholders.
+    first = adapter.resolve_view(bv, options(map_paths=(str(lib),))).plan.mismatches[0]
+    assert first.origin == str(lib)
 
 
 def test_mismatched_names_can_be_renamed_and_reverted():
     bv = by_ordinal_view("WSAStartupFromOtherBuild", 115, size=8)
-    outcome = adapter.resolve_view(bv, adapter.Options(rename_mismatched=True))
+    outcome = adapter.resolve_view(bv, options(rename_mismatched=True))
     assert outcome.applied.renamed == 1 and bv.get_symbol_at(IAT).raw_name == "WSAStartup"
-    again = adapter.resolve_view(bv, adapter.Options(rename_mismatched=True))
+    again = adapter.resolve_view(bv, options(rename_mismatched=True))
     assert again.plan.mismatches == () and again.plan.actions == ()
     adapter.revert(bv)
     assert bv.get_symbol_at(IAT).raw_name == "WSAStartupFromOtherBuild"
@@ -561,7 +603,7 @@ def test_names_renamed_by_ordinal_resolver_are_not_second_guessed(tmp_path):
     bv = by_ordinal_view("Ordinal_WS2_32_115", 115)
     adapter.resolve_view(bv, adapter.Options(map_paths=(str(path),)))
     assert bv.get_symbol_at(IAT).raw_name == "VendorStartup"
-    outcome = adapter.resolve_view(bv, adapter.Options(rename_mismatched=True))
+    outcome = adapter.resolve_view(bv, options(rename_mismatched=True))
     assert outcome.plan.mismatches == () and bv.get_symbol_at(IAT).raw_name == "VendorStartup"
 
 
@@ -577,9 +619,9 @@ def test_the_relocated_iat_does_not_hide_imports_by_ordinal():
 
 def test_bound_and_delay_loaded_imports_by_ordinal_are_verified():
     bound = by_ordinal_view("WSAStartupFromOtherBuild", 115, size=8, bound_iat=True)
-    assert [m.expected for m in adapter.resolve_view(bound, adapter.Options()).plan.mismatches] == ["WSAStartup"]
+    assert [m.expected for m in adapter.resolve_view(bound, options()).plan.mismatches] == ["WSAStartup"]
     delayed = by_ordinal_view("WSAStartupFromOtherBuild", 115, slot=Slot("WS2_32.dll", IAT - BASE, 115, delayed=True))
-    assert [m.expected for m in adapter.resolve_view(delayed, adapter.Options()).plan.mismatches] == ["WSAStartup"]
+    assert [m.expected for m in adapter.resolve_view(delayed, options()).plan.mismatches] == ["WSAStartup"]
 
 
 @pytest.mark.parametrize("slot,namespace,symbol_ordinal", [
@@ -590,13 +632,13 @@ def test_bound_and_delay_loaded_imports_by_ordinal_are_verified():
 ])
 def test_imports_the_table_does_not_confirm_are_not_verified(slot, namespace, symbol_ordinal):
     bv = by_ordinal_view("SomethingElse", 115, slot=slot, namespace=namespace, symbol_ordinal=symbol_ordinal)
-    outcome = adapter.resolve_view(bv, adapter.Options(rename_mismatched=True))
+    outcome = adapter.resolve_view(bv, options(rename_mismatched=True))
     assert outcome.plan.mismatches == () and bv.get_symbol_at(IAT).raw_name == "SomethingElse"
 
 
 def test_the_import_table_completes_symbols_without_module_or_ordinal():
     bv = by_ordinal_view("WSAStartupFromOtherBuild", 115, namespace=None, symbol_ordinal=0)
-    (mismatch,) = adapter.resolve_view(bv, adapter.Options()).plan.mismatches
+    (mismatch,) = adapter.resolve_view(bv, options()).plan.mismatches
     assert (mismatch.module, mismatch.ordinal, mismatch.expected) == ("ws2_32", 115, "WSAStartup")
 
 
@@ -605,7 +647,7 @@ def test_the_extern_symbol_of_a_confirmed_import_is_verified_too():
     bv.add_auto_symbol(bn.Symbol(bn.SymbolType.ExternalSymbol, EXTERN, "WSAStartupFromOtherBuild",
                                  namespace=bv.external_namespace(), ordinal=115))
     bv.store_metadata("SymbolExternalLibraryMapping", {"WSAStartupFromOtherBuild": "WS2_32.dll"})
-    outcome = adapter.resolve_view(bv, adapter.Options(rename_mismatched=True))
+    outcome = adapter.resolve_view(bv, options(rename_mismatched=True))
     assert sorted(m.kind for m in outcome.plan.mismatches) == ["ExternalSymbol", "ImportAddressSymbol"]
     assert bv.get_symbol_at(IAT).raw_name == bv.get_symbol_at(EXTERN).raw_name == "WSAStartup"
 
@@ -617,7 +659,7 @@ def test_a_rebased_view_maps_the_import_table_at_its_own_base():
     bv.add_auto_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x10003000, "WSAStartupFromOtherBuild",
                                  namespace="WS2_32", ordinal=115))
     assert adapter.import_slots(bv)[0x10003000].ordinal == 115
-    assert len(adapter.resolve_view(bv, adapter.Options()).plan.mismatches) == 1
+    assert len(adapter.resolve_view(bv, options()).plan.mismatches) == 1
 
 
 def test_views_without_a_usable_file_fall_back_to_the_view_bytes(monkeypatch):
@@ -626,9 +668,9 @@ def test_views_without_a_usable_file_fall_back_to_the_view_bytes(monkeypatch):
                                    namespace="WS2_32", ordinal=115))
     assert adapter.import_slots(bare) is None
     bare.write(IAT, (0x80000000 | 115).to_bytes(4, "little"))  # an unrelocated thunk can be trusted
-    assert len(adapter.resolve_view(bare, adapter.Options()).plan.mismatches) == 1
+    assert len(adapter.resolve_view(bare, options()).plan.mismatches) == 1
     bare.add_relocation(IAT, 4, EXTERN)  # a relocated one cannot
-    assert adapter.resolve_view(bare, adapter.Options()).plan.mismatches == ()
+    assert adapter.resolve_view(bare, options()).plan.mismatches == ()
 
     junk = bn.BinaryView(b"\0" * 0x8000, start=BASE, raw=b"not a PE file")
     assert adapter.import_slots(junk) is None and any("import tables not read" in t for _l, t, _g in bn.LOG)
@@ -726,14 +768,14 @@ def folded_map(tmp_path):
 
 def test_folded_ordinals_are_reported_and_tagged(tmp_path):
     bv = make_view(imports=(("MFC42.DLL", 300),))
-    outcome = adapter.resolve_view(bv, adapter.Options(map_paths=(folded_map(tmp_path),), use_bundled=False))
+    outcome = adapter.resolve_view(bv, adapter.Options(map_paths=(folded_map(tmp_path),)))
     assert [u.reason for u in outcome.plan.unresolved] == [REASON_FOLDED, REASON_FOLDED]
     assert bv.get_tags_at(IAT)[0].data == "mfc42!#300: the code is shared by ?A@@YAXXZ, ?B@@YAXXZ"
 
 
 def test_folded_ordinals_can_take_the_first_candidate(tmp_path):
     bv = make_view(imports=(("MFC42.DLL", 300),))
-    adapter.resolve_view(bv, adapter.Options(map_paths=(folded_map(tmp_path),), folded="first", use_bundled=False))
+    adapter.resolve_view(bv, adapter.Options(map_paths=(folded_map(tmp_path),), folded="first"))
     assert bv.get_symbol_at(IAT).raw_name == "?A@@YAXXZ"
     assert bv.get_comment_at(IAT).endswith("; identical code folding; the same code is also ?B@@YAXXZ")
     assert bv.get_comment_at(IAT).startswith(COMMENT_PREFIX)
@@ -845,3 +887,69 @@ def test_unnamed_exports_count():
         build_pe([named(1, "a"), Export(2), Export(3, forwarder="X.Y"), Export(4, forwarder="X.#1")]).data)
     assert adapter.unnamed_exports(directory) == 1
     assert struct.calcsize("<I") == 4
+
+
+# ------------------------------------------------------------------ the versioned per-view state
+
+
+def logged(text):
+    return any(text in message for _level, message, _logger in bn.LOG)
+
+
+def test_state_round_trip_uses_one_versioned_key():
+    bv = make_view()
+    adapter.resolve_view(bv, options())
+    assert len(records(bv)) == 6 and state_part(bv, "tags") == [IAT + 12]
+    for key in (adapter.METADATA_KEY, adapter.TAGS_KEY, adapter.LIBRARIES_KEY):
+        with pytest.raises(KeyError):
+            bv.query_metadata(key)
+    assert adapter.revertible(bv) == (6, 1)
+    result = adapter.revert(bv)
+    assert result.restored == 6 and result.tags_removed == 1
+    with pytest.raises(KeyError):
+        bv.query_metadata(adapter.STATE_KEY)
+
+
+def test_legacy_keys_are_read_and_migrated_on_the_next_write(tmp_path):
+    bv = make_view()
+    adapter.resolve_view(bv, options())
+    saved_records, saved_tags = records(bv), state_part(bv, "tags")
+    legacy_view(bv, renames=saved_records, tags=saved_tags)  # a database written by an earlier build
+    assert adapter.revertible(bv) == (6, 1)
+    mutations = len(bv.mutations)
+    assert adapter.resolve_view(bv, options()).applied.renamed == 0
+    assert len(bv.mutations) == mutations  # nothing new: the database is not touched
+    path = tmp_path / "map.json"
+    save_map_file(path, MapDocument.create([MapTable.create("ws2_32", "any", {77: "WSAFromMap"})]))
+    outcome = adapter.resolve_view(bv, adapter.Options(map_paths=(str(path),)))
+    assert outcome.applied.renamed == 2 and len(records(bv)) == 8 and state_part(bv, "tags") == []
+    for key in (adapter.METADATA_KEY, adapter.TAGS_KEY, adapter.LIBRARIES_KEY):
+        with pytest.raises(KeyError):
+            bv.query_metadata(key)
+    assert adapter.revert(bv).restored == 8 and bv.get_symbol_at(IAT).raw_name == "Ordinal_WS2_32_23"
+
+
+@pytest.mark.parametrize("stored", [
+    "not json", "[]", json.dumps({"format": "other", "version": 1}), json.dumps({"version": 1}), 42,
+    json.dumps({"format": adapter.STATE_FORMAT, "version": 1, "renames": [{"address": "1"}], "tags": [True]}),
+])
+def test_a_damaged_state_reads_as_empty(stored):
+    bv = make_view(imports=(("WS2_32.dll", 23),))
+    legacy_view(bv, renames=[{"address": IAT, "kind": "ImportAddressSymbol", "old": "a", "new": "b"}])
+    bv.store_metadata(adapter.STATE_KEY, stored)  # the state wins over the keys of earlier builds
+    assert adapter.revertible(bv) == (0, 0) and adapter.revert(bv).restored == 0
+    outcome = adapter.resolve_view(bv, options())
+    assert outcome.applied.renamed == 2 and len(records(bv)) == 2  # a damaged state is rewritten
+
+
+def test_a_state_of_another_version_is_neither_read_nor_overwritten():
+    bv = make_view(imports=(("WS2_32.dll", 23), ("WS2_32.dll", 77)))
+    newer = json.dumps({"format": adapter.STATE_FORMAT, "version": 2, "tags": [IAT + 4],
+                        "renames": [{"address": IAT, "kind": "ImportAddressSymbol", "old": "a", "new": "b"}]})
+    bv.store_metadata(adapter.STATE_KEY, newer)
+    assert adapter.revertible(bv) == (0, 0)
+    assert logged(f"the per-view state {adapter.STATE_KEY} has version '2'")
+    outcome = adapter.resolve_view(bv, options())
+    assert outcome.applied.renamed == 2
+    assert bv.query_metadata(adapter.STATE_KEY) == newer  # left exactly as the newer build wrote it
+    assert adapter.revert(bv).restored == 0 and bv.query_metadata(adapter.STATE_KEY) == newer

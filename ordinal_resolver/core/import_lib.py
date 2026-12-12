@@ -89,12 +89,20 @@ def _short_import(member: bytes, offset: int) -> Optional[ShortImport]:
         return None  # an anonymous object (for example /GL bitcode), not an import
     if data_size > len(member) - _IMPORT_HEADER_SIZE:
         raise ParseError("import object strings run past the archive member", offset)
-    strings = member[_IMPORT_HEADER_SIZE:_IMPORT_HEADER_SIZE + data_size].split(b"\0")
-    if len(strings) < 2 or not strings[0] or not strings[1]:
+    # The first two NUL-separated strings, found in place: nothing proportional to the member is built.
+    end = _IMPORT_HEADER_SIZE + data_size
+    first = member.find(b"\0", _IMPORT_HEADER_SIZE, end)
+    if first < 0:
         raise ParseError("import object lacks its symbol or DLL name", offset)
-    if len(strings[0]) > _MAX_IMPORT_STRING or len(strings[1]) > _MAX_IMPORT_STRING:
+    second = member.find(b"\0", first + 1, end)
+    if second < 0:
+        second = end
+    symbol, dll = member[_IMPORT_HEADER_SIZE:first], member[first + 1:second]
+    if not symbol or not dll:
+        raise ParseError("import object lacks its symbol or DLL name", offset)
+    if len(symbol) > _MAX_IMPORT_STRING or len(dll) > _MAX_IMPORT_STRING:
         raise ParseError("import object name too long", offset)
-    return ShortImport(machine, _decode(strings[0]), _decode(strings[1]), ordinal, (info >> 2) & 7, info & 3)
+    return ShortImport(machine, _decode(symbol), _decode(dll), ordinal, (info >> 2) & 7, info & 3)
 
 
 def _iter_import_library(data: BytesLike) -> Iterator[ShortImport]:
@@ -166,15 +174,14 @@ def undecorate_c_name(name: str, machine: int) -> str:
 
 def ordinal_imports(data: BytesLike) -> Dict[int, Dict[int, List[str]]]:
     """``{machine: {ordinal: [C name, ...]}}`` for every import-by-ordinal object of a library."""
-    result: Dict[int, Dict[int, List[str]]] = {}
+    # Dicts keep insertion order: each name is listed once, in archive order, in constant time.
+    found: Dict[int, Dict[int, Dict[str, None]]] = {}
     for entry in iter_import_library(data):
         if entry.name_type != _NAME_TYPE_ORDINAL:
             continue
-        names = result.setdefault(entry.machine, {}).setdefault(entry.ordinal_or_hint, [])
-        name = undecorate_c_name(entry.symbol, entry.machine)
-        if name not in names:
-            names.append(name)
-    return result
+        names = found.setdefault(entry.machine, {}).setdefault(entry.ordinal_or_hint, {})
+        names.setdefault(undecorate_c_name(entry.symbol, entry.machine), None)
+    return {machine: {ordinal: list(names) for ordinal, names in table.items()} for machine, table in found.items()}
 
 
 def tables_from_import_library(data: BytesLike, source: str = "") -> List[MapTable]:
@@ -202,9 +209,9 @@ def tables_from_import_library(data: BytesLike, source: str = "") -> List[MapTab
 
 # ---------------------------------------------------------------------------------------------- .def files
 
-_DEF_SECTIONS = {"LIBRARY", "NAME", "EXPORTS", "IMPORTS", "DESCRIPTION", "STACKSIZE", "HEAPSIZE", "SECTIONS",
-                 "SEGMENTS", "STUB", "VERSION", "CODE", "DATA"}
-_DEF_ATTRIBUTES = {"NONAME", "PRIVATE", "DATA", "CONSTANT"}
+_DEF_SECTIONS = frozenset({"LIBRARY", "NAME", "EXPORTS", "IMPORTS", "DESCRIPTION", "STACKSIZE", "HEAPSIZE",
+                           "SECTIONS", "SEGMENTS", "STUB", "VERSION", "CODE", "DATA"})
+_DEF_ATTRIBUTES = frozenset({"NONAME", "PRIVATE", "DATA", "CONSTANT"})
 _DEF_ENTRY = re.compile(r'(?P<name>"[^"]+"|[^\s=@;"]+)(?:\s*==?\s*(?P<internal>"[^"]+"|[^\s@;"]+))?'
                         r'(?:\s*@\s*(?P<ordinal>[0-9]{1,5}))?(?P<rest>.*)')
 

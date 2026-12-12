@@ -1,6 +1,7 @@
 import os
 import struct
 import sys
+import tracemalloc
 
 import pytest
 
@@ -22,7 +23,7 @@ from ordinal_resolver.core.pe_exports import (
 )
 from pe_synth import TEXT_RVA, Export, build_pe, expected_entries, named, sample_exports
 
-SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
+SYSTEM_ROOT = os.environ.get("SystemRoot", "")  # set on every Windows host; the opt-in tests skip without it
 
 
 def rows(directory):
@@ -251,6 +252,81 @@ def test_non_ascii_names_are_decoded_deterministically():
     offset = built.offsets["export_directory"] + (name_rva - built.rvas["export_directory"])
     data[offset] = 0xFF
     assert parse_export_directory(bytes(data)).entries[0].name == "\\xff"
+
+
+def _name_offset(built, data, position):
+    name_rva = struct.unpack_from("<I", data, built.offsets["name_pointers"] + 4 * position)[0]
+    return name_rva, built.offsets["export_directory"] + (name_rva - built.rvas["export_directory"])
+
+
+def test_names_sharing_one_undecodable_string_are_decoded_once():
+    # Every name pointer names one 4096-byte string that is not UTF-8: each entry would otherwise hold
+    # its own 16 KiB escaped copy.
+    exports = [named(i, f"n{i:04}") for i in range(1, 4096)] + [named(4096, "x" * 4096)]
+    built = build_pe(exports)
+    data = bytearray(built.data)
+    long_rva, long_offset = _name_offset(built, data, 4095)
+    data[long_offset:long_offset + 4096] = b"\xFF" * 4096
+    for position in range(4096):
+        struct.pack_into("<I", data, built.offsets["name_pointers"] + 4 * position, long_rva)
+    data = bytes(data)
+    tracemalloc.start()
+    try:
+        directory = parse_export_directory(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    names = {entry.name for entry in directory.entries}
+    assert names == {"\\xff" * 4096} and len(directory.entries) == 4096
+    assert peak < 16 * 1024 * 1024
+
+
+def test_export_string_byte_budget(monkeypatch):
+    # Distinct, overlapping pointers (suffixes of one long name) defeat a per-RVA cache; the byte budget
+    # still bounds them.
+    exports = [named(i, f"n{i:02}") for i in range(1, 64)] + [named(64, "y" * 1000)]
+    built = build_pe(exports)
+    data = bytearray(built.data)
+    long_rva, _offset = _name_offset(built, data, 63)
+    for position in range(64):
+        struct.pack_into("<I", data, built.offsets["name_pointers"] + 4 * position, long_rva + 10 * position)
+    data = bytes(data)
+    directory = parse_export_directory(data)
+    assert sorted(len(entry.name) for entry in directory.entries) == sorted(1000 - 10 * p for p in range(64))
+    monkeypatch.setattr(pe_exports, "MAX_EXPORT_STRING_BYTES", 10_000)
+    with pytest.raises(ParseError, match="export names and forwarders exceed 10000 bytes"):
+        parse_export_directory(data)
+
+
+def test_undecodable_export_string_budget(monkeypatch):
+    built = build_pe([named(1, "a"), named(2, "z" * 200)])
+    data = bytearray(built.data)
+    _rva, offset = _name_offset(built, data, 1)
+    data[offset:offset + 200] = b"\xFF" * 200
+    data = bytes(data)
+    monkeypatch.setattr(pe_exports, "MAX_UNDECODABLE_BYTES", 200)
+    assert parse_export_directory(data).names_by_ordinal() == {1: "a", 2: "\\xff" * 200}
+    monkeypatch.setattr(pe_exports, "MAX_UNDECODABLE_BYTES", 100)
+    with pytest.raises(ParseError, match="not UTF-8"):
+        parse_export_directory(data)
+    # Valid UTF-8 never counts against the undecodable budget.
+    assert parse_export_directory(build_pe([named(1, "a"), named(2, "z" * 200)]).data).names_by_ordinal()[2] == \
+        "z" * 200
+
+
+def test_forwarders_sharing_one_string_are_decoded_once(monkeypatch):
+    exports = [Export(1, (), forwarder="X.Y")] + [Export(i) for i in range(2, 51)]
+    built = build_pe(exports)
+    data = bytearray(built.data)
+    forwarder_rva = struct.unpack_from("<I", data, built.offsets["eat"])[0]
+    forwarder_offset = built.offsets["export_directory"] + (forwarder_rva - built.rvas["export_directory"])
+    data[forwarder_offset:forwarder_offset + 3] = b"X.\xFF"
+    for index in range(50):
+        struct.pack_into("<I", data, built.offsets["eat"] + 4 * index, forwarder_rva)
+    monkeypatch.setattr(pe_exports, "MAX_UNDECODABLE_BYTES", 3)  # one decode fits, fifty would not
+    entries = parse_export_directory(bytes(data)).entries
+    assert len(entries) == 50
+    assert all(entry.is_forwarder and entry.forwarder_name == "X.\\xff" for entry in entries)
 
 
 def test_string_ended_by_the_sections_zero_fill():

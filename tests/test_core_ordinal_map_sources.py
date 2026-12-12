@@ -14,7 +14,6 @@ from ordinal_resolver.core.ordinal_map import (
     decode_document,
     encode_document,
     forwarder_names,
-    load_bundled_maps,
     ordinal_forwarders,
     table_from_export_directory,
     table_from_pe,
@@ -31,8 +30,8 @@ def test_origins_are_kept_and_merged():
     merged.update_from(first)
     assert merged.origin("ws2_32", 23) == "C:/a.json"
     relabelled = OrdinalMap()
-    relabelled.update_from(first, origin="bundled")
-    assert relabelled.origin("ws2_32", 23) == "bundled"
+    relabelled.update_from(first, origin="vendor.lib")
+    assert relabelled.origin("ws2_32", 23) == "vendor.lib"
     plain = OrdinalMap()
     plain.update_from({("ws2_32", 1): "accept"})
     assert plain.origin("ws2_32", 1) == ""
@@ -47,12 +46,12 @@ def test_conflicts_are_collected():
     kept.add("ws2_32", 23, "socket", origin="C:/x64/ws2_32.dll")
     kept.add("ws2_32", 19, "send", origin="C:/x64/ws2_32.dll")
     other = OrdinalMap()
-    other.add("ws2_32", 23, "WSASocketA", origin="bundled")
-    other.add("ws2_32", 19, "send", origin="bundled")  # same name: no conflict
-    other.add("ws2_32", 3, "closesocket", origin="bundled")
+    other.add("ws2_32", 23, "WSASocketA", origin="vendor.lib")
+    other.add("ws2_32", 19, "send", origin="vendor.lib")  # same name: no conflict
+    other.add("ws2_32", 3, "closesocket", origin="vendor.lib")
     conflicts = []
     assert kept.update_from(other, conflicts=conflicts) == 1
-    assert conflicts == [Conflict("ws2_32", 23, "socket", "C:/x64/ws2_32.dll", "WSASocketA", "bundled")]
+    assert conflicts == [Conflict("ws2_32", 23, "socket", "C:/x64/ws2_32.dll", "WSASocketA", "vendor.lib")]
     assert kept.update_from(other) == 0  # without a list, nothing is collected
 
 
@@ -69,8 +68,8 @@ def test_module_counts():
 
 def test_candidates():
     maps = OrdinalMap()
-    assert maps.add_candidates("MFC42.DLL", 300, ["A", "B", "A", "C"], origin="bundled")
-    assert maps.candidates("mfc42", 300) == ("A", "B", "C") and maps.candidate_origin("mfc42", 300) == "bundled"
+    assert maps.add_candidates("MFC42.DLL", 300, ["A", "B", "A", "C"], origin="vendor.lib")
+    assert maps.candidates("mfc42", 300) == ("A", "B", "C") and maps.candidate_origin("mfc42", 300) == "vendor.lib"
     assert maps.candidates("mfc42", 301) == () and maps.candidate_origin("mfc42", 301) == ""
     assert maps.candidates("", 300) == ()
     assert not maps.add_candidates("mfc42", 300, ["X", "Y"])
@@ -86,19 +85,19 @@ def test_candidates():
 
 def test_candidates_travel_with_merges_copies_and_subsets():
     source = OrdinalMap()
-    source.add_candidates("mfc42", 300, ["A", "B"], origin="bundled")
-    source.add("mfc42", 1, "One", origin="bundled")
+    source.add_candidates("mfc42", 300, ["A", "B"], origin="vendor.lib")
+    source.add("mfc42", 1, "One", origin="vendor.lib")
     source.add("ws2_32", 23, "socket")
     target = OrdinalMap()
     target.update_from(source)
-    assert target.candidates("mfc42", 300) == ("A", "B") and target.candidate_origin("mfc42", 300) == "bundled"
+    assert target.candidates("mfc42", 300) == ("A", "B") and target.candidate_origin("mfc42", 300) == "vendor.lib"
     relabelled = OrdinalMap()
     relabelled.update_from(source, origin="x")
     assert relabelled.candidate_origin("mfc42", 300) == "x"
     assert source.copy().candidates("mfc42", 300) == ("A", "B")
     subset = source.subset(["MFC42"])
     assert dict(subset) == {("mfc42", 1): "One"} and subset.candidates("mfc42", 300) == ("A", "B")
-    assert subset.origin("mfc42", 1) == "bundled" and len(source.subset(["ws2_32"]).candidate_items()) == 0
+    assert subset.origin("mfc42", 1) == "vendor.lib" and len(source.subset(["ws2_32"]).candidate_items()) == 0
 
 
 def test_tables_with_candidates_round_trip():
@@ -165,9 +164,9 @@ def test_document_ordinal_map_carries_candidates_by_architecture():
         MapTable.create("mfc42", "any", {}, candidates={5: ["AnyA", "AnyB"], 6: ["SixA", "SixB"]}),
         MapTable.create("mfc42", "x86", {6: "Six"}, candidates={5: ["X86A", "X86B"]}),
     ])
-    x86 = document.ordinal_map("x86", origin="bundled")
+    x86 = document.ordinal_map("x86", origin="vendor.lib")
     assert x86.candidates("mfc42", 5) == ("X86A", "X86B") and x86.lookup("mfc42", 6) == "Six"
-    assert x86.candidate_origin("mfc42", 5) == "bundled" and x86.origin("mfc42", 6) == "bundled"
+    assert x86.candidate_origin("mfc42", 5) == "vendor.lib" and x86.origin("mfc42", 6) == "vendor.lib"
     neutral = document.ordinal_map("")
     assert neutral.candidates("mfc42", 5) == ("AnyA", "AnyB") and neutral.candidates("mfc42", 6) == ("SixA", "SixB")
 
@@ -192,12 +191,6 @@ def test_forwarders_name_ordinal_only_exports():
     assert table_from_export_directory(directory, forwarders=False).as_dict() == {1: "Plain", 4: "NamedForward"}
     data = build_pe(exports, dll_name="shlwapi.dll").data
     assert table_from_pe(None, data, forwarders=False).as_dict() == {1: "Plain", 4: "NamedForward"}
-
-
-def test_bundled_maps_carry_their_origin():
-    maps = load_bundled_maps("x86", ["ws2_32"])
-    assert maps.origin("ws2_32", 23) == "bundled"
-    assert load_bundled_maps("x86", ["ws2_32"], origin="shipped").origin("ws2_32", 23) == "shipped"
 
 
 def test_forwarders_above_ordinal_65535_are_ignored():

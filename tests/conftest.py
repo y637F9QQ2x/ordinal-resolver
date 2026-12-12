@@ -21,6 +21,14 @@ assert os.path.dirname(os.path.dirname(os.path.abspath(binaryninja.__file__))) =
     "tests must run against tests/fake_binaryninja, not a real Binary Ninja installation"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _sample_map(tmp_path_factory):
+    """Write the synthetic sample map (tests/sample_maps.py) once per session."""
+    import sample_maps
+
+    return sample_maps.write(tmp_path_factory.mktemp("sample-map"))
+
+
 @pytest.fixture(autouse=True)
 def _reset_fake_binaryninja():
     binaryninja._reset_all()

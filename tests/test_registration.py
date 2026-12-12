@@ -9,6 +9,7 @@ import binaryninja as bn
 import pytest
 
 from fake_views import IAT, make_view
+from sample_maps import path as sample_map
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_COMMANDS = [
@@ -48,7 +49,7 @@ def test_commands_registered_under_a_random_package_name(unload):
     plugin = sys.modules[f"{name}.ordinal_resolver.plugin"]
     assert sys.modules[f"{name}.ordinal_resolver.bn_adapter"] is plugin.adapter
     assert f"{name}.ordinal_resolver.core.planner" in sys.modules  # relative imports resolved inside the package
-    assert bn.Settings().contains("ordinalResolver.useBundledMaps")
+    assert bn.Settings().contains("ordinal_resolver.mapPaths")
     assert len(bn.BinaryViewType.initial_analysis_callbacks) == 1  # automatic resolving (off by default)
 
 
@@ -101,6 +102,7 @@ def test_registered_actions_work_through_the_wrappers(unload):
     name = load_entry_point()
     unload.append(name)
     commands = {c["name"]: c for c in bn.PluginCommand.registered}
+    bn.Settings().set_string_list("ordinal_resolver.mapPaths", [sample_map()])  # no maps are bundled
     bv = make_view()
     resolve = commands["Ordinal Resolver\\Resolve Ordinal Imports"]
     assert resolve["is_valid"](bv) is True and resolve["is_valid"](None) is False

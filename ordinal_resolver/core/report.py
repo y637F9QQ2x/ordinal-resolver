@@ -8,6 +8,7 @@ symbols of one import, ``(module, ordinal)``, into one row.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .ordinal_map import Conflict
@@ -20,6 +21,7 @@ __all__ = [
     "KIND_LABELS",
     "MAX_COMMENT_LENGTH",
     "MAX_CONFLICT_ROWS",
+    "MAX_REPORT_ROWS",
     "UnresolvedRow",
     "comment_for",
     "count_imports",
@@ -36,14 +38,16 @@ __all__ = [
 COMMENT_PREFIX = "[ordinal-resolver]"
 MAX_COMMENT_LENGTH = 1024
 MAX_CONFLICT_ROWS = 200
-KIND_LABELS = {
+#: Rows per Markdown table (renamed, unresolved, mismatched); the plain-text report lists every row.
+MAX_REPORT_ROWS = 2000
+KIND_LABELS = MappingProxyType({
     "ImportAddressSymbol": "IAT",
     "ExternalSymbol": "extern",
     "FunctionSymbol": "thunk",
     "ImportedFunctionSymbol": "imported function",
     "ImportedDataSymbol": "imported data",
-}
-_KIND_ORDER = {kind: index for index, kind in enumerate(KIND_LABELS)}
+})
+_KIND_ORDER = MappingProxyType({kind: index for index, kind in enumerate(KIND_LABELS)})
 FIX_HINT = ("To resolve these, add a map, import library or .def file (*Extra ordinal maps*), a directory with "
             "the DLL (*DLL search paths*), or run *Resolve Ordinal Imports Using DLL...*.")
 FIX_HINT_TEXT = FIX_HINT.replace("*", "'")
@@ -54,7 +58,7 @@ def _shorten(text: str, limit: int) -> str:
 
 
 def comment_for(action: RenameAction) -> str:
-    """IAT comment: ``[ordinal-resolver] Ordinal_WS2_32_23 = ws2_32!#23 -> socket (bundled)``."""
+    """IAT comment: ``[ordinal-resolver] Ordinal_WS2_32_23 = ws2_32!#23 -> socket (<source>)``."""
     text = f"{COMMENT_PREFIX} {action.old_name} = {action.module}!#{action.ordinal} -> {action.target or action.new_name}"
     if action.origin:
         text += f" ({action.origin})"
@@ -69,9 +73,11 @@ def tag_text(item: Unresolved) -> str:
 
 
 def _cell(text: object) -> str:
+    # "&" goes before "<" and ">" so their entities are not escaped twice; escaped brackets stop names
+    # from the analysed files from becoming links or remote images.
     value = str(text)
-    for char, escaped in (("\\", "\\\\"), ("|", "\\|"), ("`", "\\`"), ("*", "\\*"), ("_", "\\_"),
-                          ("<", "&lt;"), (">", "&gt;"), ("\n", " "), ("\r", " ")):
+    for char, escaped in (("\\", "\\\\"), ("&", "&amp;"), ("|", "\\|"), ("`", "\\`"), ("*", "\\*"), ("_", "\\_"),
+                          ("[", "\\["), ("]", "\\]"), ("<", "&lt;"), (">", "&gt;"), ("\n", " "), ("\r", " ")):
         value = value.replace(char, escaped)
     return value
 
@@ -212,7 +218,7 @@ def _summary(plan: RenamePlan, resolved: Sequence[ImportRow], unresolved: Sequen
         text += (f" {already_renamed} symbol(s) had already been renamed by Ordinal Resolver "
                  f"(use Revert Resolved Names to undo them).")
     if plan.mismatches:
-        text += f" {len(plan.mismatches)} existing name(s) disagree with the bundled maps (see below)."
+        text += f" {len(plan.mismatches)} existing name(s) disagree with the ordinal maps (see below)."
     return text
 
 
@@ -272,7 +278,7 @@ def plan_markdown(plan: RenamePlan, *, title: str = "Ordinal Resolver", applied:
         if with_status:
             header, rule = header + " Status |", rule + " --- |"
         lines += [f"## {_resolved_heading(dry_run, applied)}", "", header, rule]
-        for row in resolved:
+        for row in resolved[:MAX_REPORT_ROWS]:
             cells = [_cell(row.module), str(row.ordinal), _cell(row.old), _cell(row.new), _address(row.address),
                      _cell(", ".join(row.kinds)), _cell(row.origin or "-")]
             if with_note:
@@ -280,30 +286,34 @@ def plan_markdown(plan: RenamePlan, *, title: str = "Ordinal Resolver", applied:
             if with_status:
                 cells.append(_cell(row.status))
             lines.append("| " + " | ".join(cells) + " |")
+        lines += _more_rows(len(resolved))
         lines.append("")
     if unresolved:
         lines += ["## Unresolved", "", "| Module | Ordinal | Placeholder | IAT address | Symbols | Why |",
                   "| --- | ---: | --- | --- | --- | --- |"]
-        for item in unresolved:
+        for item in unresolved[:MAX_REPORT_ROWS]:
             lines.append(f"| {_cell(item.module or '?')} | {item.ordinal} | {_cell(item.name)} | "
                          f"{_address(item.address)} | {_cell(', '.join(item.kinds))} | {_cell(item.explanation)} |")
+        lines += _more_rows(len(unresolved))
         lines.append("")
         if any(item.reason in FIXABLE_REASONS for item in unresolved):
             lines += [FIX_HINT, ""]
     if plan.mismatches:
-        lines += ["## Names that disagree with the bundled maps", "",
-                  "These imports by ordinal already had a name, but the bundled (build-stable) map names the "
-                  "ordinal differently. The existing name probably came from a type library for another build "
-                  "of the DLL.", "",
-                  "| Address | Module | Ordinal | Current name | Bundled name |", "| --- | --- | ---: | --- | --- |"]
-        for item in _sorted_mismatches(plan.mismatches):
+        lines += ["## Names that disagree with the ordinal maps", "",
+                  "These imports by ordinal already had a name, but the configured ordinal maps (*Extra ordinal "
+                  "maps*) name the ordinal differently. The existing name probably came from a type library for "
+                  "another build of the DLL.", "",
+                  "| Address | Module | Ordinal | Current name | Name in the maps | Source |",
+                  "| --- | --- | ---: | --- | --- | --- |"]
+        for item in _sorted_mismatches(plan.mismatches)[:MAX_REPORT_ROWS]:
             lines.append(f"| {_address(item.address)} | {_cell(item.module)} | {item.ordinal} | {_cell(item.name)} | "
-                         f"{_cell(item.expected)} |")
+                         f"{_cell(item.expected)} | {_cell(item.origin or '-')} |")
+        lines += _more_rows(len(plan.mismatches))
         lines.append("")
         if renaming_mismatches:
             lines += ["They are renamed too, because *Rename mismatched names* is on.", ""]
         else:
-            lines += ["Turn on *Rename mismatched names* (`ordinalResolver.renameMismatched`) to replace them.", ""]
+            lines += ["Turn on *Rename mismatched names* (`ordinal_resolver.renameMismatched`) to replace them.", ""]
     if conflicts:
         lines += ["## Sources disagree", "", "| Module | Ordinal | Used | From | Ignored | From |",
                   "| --- | ---: | --- | --- | --- | --- |"]
@@ -322,6 +332,13 @@ def plan_markdown(plan: RenamePlan, *, title: str = "Ordinal Resolver", applied:
     if notes:
         lines += ["Also:", ""] + [f"* {_cell(note)}" for note in notes] + [""]
     return "\n".join(lines)
+
+
+def _more_rows(total: int) -> List[str]:
+    """The line that ends a Markdown table cut at MAX_REPORT_ROWS rows (nothing when it was not cut)."""
+    if total <= MAX_REPORT_ROWS:
+        return []
+    return ["", f"... and {total - MAX_REPORT_ROWS} more (the plain-text report lists them all)."]
 
 
 def _sorted_mismatches(items: Iterable[Mismatch]) -> List[Mismatch]:
@@ -361,10 +378,10 @@ def plan_text(plan: RenamePlan, *, title: str = "Ordinal Resolver", applied: Opt
     if any(item.reason in FIXABLE_REASONS for item in unresolved):
         lines.append(FIX_HINT_TEXT)
     if plan.mismatches:
-        lines.append("Names that disagree with the bundled maps:")
+        lines.append("Names that disagree with the ordinal maps:")
     for mismatch in _sorted_mismatches(plan.mismatches):
         lines.append(f"  {_address(mismatch.address):>12}  {mismatch.module}!#{mismatch.ordinal}  {mismatch.name}, "
-                     f"bundled map: {mismatch.expected}")
+                     f"maps: {mismatch.expected} ({mismatch.origin or '-'})")
     if conflicts:
         lines.append("Sources disagree:")
     for conflict in _sorted_conflicts(conflicts)[:MAX_CONFLICT_ROWS]:

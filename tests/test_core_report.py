@@ -1,9 +1,13 @@
+import re
+
+from ordinal_resolver.core import report
 from ordinal_resolver.core.ordinal_map import Conflict, OrdinalMap
 from ordinal_resolver.core.planner import ImportSymbol, Mismatch, RenameAction, RenamePlan, Unresolved, build_plan
 from ordinal_resolver.core.report import (
     COMMENT_PREFIX,
     MAX_COMMENT_LENGTH,
     MAX_CONFLICT_ROWS,
+    MAX_REPORT_ROWS,
     comment_for,
     count_imports,
     group_actions,
@@ -45,9 +49,9 @@ def test_comment_for():
     action = RenameAction("Ordinal_WS2_32_23", "socket", "ws2_32", 23, 0x403010, target="socket")
     assert comment_for(action) == "[ordinal-resolver] Ordinal_WS2_32_23 = ws2_32!#23 -> socket"
     assert comment_for(action).startswith(COMMENT_PREFIX)
-    sourced = RenameAction("Ordinal_WS2_32_23", "socket", "ws2_32", 23, target="socket", origin="bundled",
+    sourced = RenameAction("Ordinal_WS2_32_23", "socket", "ws2_32", 23, target="socket", origin="maps.json",
                            note="also X")
-    assert comment_for(sourced) == "[ordinal-resolver] Ordinal_WS2_32_23 = ws2_32!#23 -> socket (bundled); also X"
+    assert comment_for(sourced) == "[ordinal-resolver] Ordinal_WS2_32_23 = ws2_32!#23 -> socket (maps.json); also X"
     untargeted = RenameAction("Ordinal_M_1", "x", "m", 1)
     assert comment_for(untargeted).endswith("m!#1 -> x")
 
@@ -66,7 +70,7 @@ def test_tag_text():
 
 def test_markdown_report_known_answer():
     plan = _plan()
-    text = plan_markdown(plan, applied=_applied(plan), sources=["bundled maps for x86"])
+    text = plan_markdown(plan, applied=_applied(plan), sources=["maps.json: 3 relevant entries (3 new)"])
     assert text == "\n".join([
         "# Ordinal Resolver",
         "",
@@ -101,7 +105,7 @@ def test_markdown_report_known_answer():
         "",
         "In order of precedence (an earlier source wins):",
         "",
-        "1. bundled maps for x86",
+        "1. maps.json: 3 relevant entries (3 new)",
         "",
     ])
 
@@ -205,14 +209,14 @@ def test_source_problems_are_listed():
 def test_sources_and_notes_appear_in_the_rows():
     maps = OrdinalMap()
     maps.add("ws2_32", 23, "socket", origin="C:/maps/a.json")
-    maps.add_candidates("mfc42", 7, ["A", "B"], origin="bundled")
+    maps.add_candidates("mfc42", 7, ["A", "B"], origin="maps.json")
     plan = build_plan(["Ordinal_WS2_32_23", "Ordinal_MFC42_7"], maps, folded="first")
     text = plan_markdown(plan, dry_run=True)
     assert "| Source | Note |" in text
     assert "| C:/maps/a.json | - |" in text
-    assert "| bundled | identical code folding; the same code is also B |" in text
+    assert "| maps.json | identical code folding; the same code is also B |" in text
     plain = plan_text(plan, dry_run=True)
-    assert "Ordinal_MFC42_7 -> A  [-; bundled]  (identical code folding; the same code is also B)" in plain
+    assert "Ordinal_MFC42_7 -> A  [-; maps.json]  (identical code folding; the same code is also B)" in plain
 
 
 def test_unresolved_hint_only_for_fixable_reasons():
@@ -234,6 +238,38 @@ def test_markdown_escapes_table_syntax():
     assert plan_markdown(plan, title="T|x").startswith("# T\\|x")
 
 
+def test_markdown_escapes_links_images_and_entities():
+    assert report._cell("[x](http://e/)") == "\\[x\\](http://e/)"
+    assert report._cell("a&lt;b") == "a&amp;lt;b"
+    assert report._cell("<&>") == "&lt;&amp;&gt;"  # "&" is escaped before the entities are added
+    plan = RenamePlan((), (Unresolved("![i](http://e/p.png)", "m", 5, 0x10, "ordinal missing from the map"),), 0)
+    row = [line for line in plan_markdown(plan).splitlines() if line.startswith("| m | 5 |")][0]
+    assert "!\\[i\\](http://e/p.png)" in row
+    assert re.search(r"(?<!\\)[\[\]]", row) is None
+
+
+def test_markdown_tables_are_capped_but_the_text_report_is_not():
+    count = MAX_REPORT_ROWS + 5
+    actions = tuple(RenameAction(f"Ordinal_M_{i}", f"f{i}", "m", i, 0x10000 + 4 * i, "ImportAddressSymbol", f"f{i}")
+                    for i in range(1, count + 1))
+    unresolved = tuple(Unresolved(f"Ordinal_N_{i}", "n", i, 0x20000 + 4 * i, "ordinal missing from the map")
+                       for i in range(1, count + 1))
+    mismatches = tuple(Mismatch(f"g{i}", "mm", i, 0x30000 + 4 * i, "ImportAddressSymbol", f"h{i}", "maps.json")
+                       for i in range(1, count + 1))
+    plan = RenamePlan(actions, unresolved, 0, mismatches)
+    lines = plan_markdown(plan).splitlines()
+    assert sum(line.startswith("| m | ") for line in lines) == MAX_REPORT_ROWS
+    assert sum(line.startswith("| n | ") for line in lines) == MAX_REPORT_ROWS
+    assert sum(line.startswith("| 0x") for line in lines) == MAX_REPORT_ROWS
+    assert lines.count("... and 5 more (the plain-text report lists them all).") == 3
+    plain = plan_text(plan).splitlines()
+    assert sum(" m!#" in line for line in plain) == count
+    assert sum(" n!#" in line for line in plain) == count
+    assert sum(" mm!#" in line for line in plain) == count
+    small = plan_markdown(RenamePlan(actions[:3], unresolved[:3], 0, mismatches[:3]))
+    assert "more (the plain-text report lists them all)" not in small
+
+
 def test_empty_plan():
     plan = build_plan(["CreateFileW"], MAPS)
     assert "No unresolved ordinal imports found." in plan_markdown(plan)
@@ -248,23 +284,27 @@ def test_rerun_says_what_was_already_renamed():
 
 
 def test_mismatches_section():
-    mismatch = Mismatch("WSAStartupX", "ws2_32", 115, 0x403000, "ImportAddressSymbol", "WSAStartup", "bundled")
+    mismatch = Mismatch("WSAStartupX", "ws2_32", 115, 0x403000, "ImportAddressSymbol", "WSAStartup", "ws2_32.lib")
     plan = RenamePlan((), (), 1, (mismatch,))
     text = plan_markdown(plan)
-    assert "1 existing name(s) disagree with the bundled maps (see below)." in text
-    assert "| 0x403000 | ws2\\_32 | 115 | WSAStartupX | WSAStartup |" in text
-    assert "Turn on *Rename mismatched names*" in text
+    assert "1 existing name(s) disagree with the ordinal maps (see below)." in text
+    assert "## Names that disagree with the ordinal maps" in text and "*Extra ordinal maps*" in text
+    assert "| 0x403000 | ws2\\_32 | 115 | WSAStartupX | WSAStartup | ws2\\_32.lib |" in text
+    assert "Turn on *Rename mismatched names* (`ordinal_resolver.renameMismatched`)" in text
     assert "They are renamed too" in plan_markdown(plan, renaming_mismatches=True)
-    assert "0x403000  ws2_32!#115  WSAStartupX, bundled map: WSAStartup" in plan_text(plan)
+    assert "0x403000  ws2_32!#115  WSAStartupX, maps: WSAStartup (ws2_32.lib)" in plan_text(plan)
+    unknown = RenamePlan((), (), 1, (Mismatch("x", "m", 1, 0, "ImportAddressSymbol", "y"),))
+    assert "| - | m | 1 | x | y | - |" in plan_markdown(unknown) and "x, maps: y (-)" in plan_text(unknown)
 
 
 def test_conflicts_section_is_capped():
-    conflicts = [Conflict("ws2_32", n, "a", "C:/x.dll", "b", "bundled") for n in range(MAX_CONFLICT_ROWS + 3)]
+    conflicts = [Conflict("ws2_32", n, "a", "C:/x.dll", "b", "vendor.lib") for n in range(MAX_CONFLICT_ROWS + 3)]
     text = plan_markdown(_plan(), conflicts=conflicts)
-    assert "## Sources disagree" in text and "| ws2\\_32 | 0 | a | C:/x.dll | b | bundled |" in text
+    assert "## Sources disagree" in text and "| ws2\\_32 | 0 | a | C:/x.dll | b | vendor.lib |" in text
     assert "... and 3 more." in text
     plain = plan_text(_plan(), conflicts=conflicts[:1] + [Conflict("m", 1, "a", "", "b", "")])
-    assert "ws2_32!#0: used a (C:/x.dll), ignored b (bundled)" in plain and "m!#1: used a (-), ignored b (-)" in plain
+    assert "ws2_32!#0: used a (C:/x.dll), ignored b (vendor.lib)" in plain
+    assert "m!#1: used a (-), ignored b (-)" in plain
     assert "... and 3 more" in plan_text(_plan(), conflicts=conflicts)
 
 
@@ -317,16 +357,17 @@ def test_revert_reports():
 
 
 def test_notes_follow_the_sources():
-    text = plan_markdown(_plan(), sources=["bundled maps for x86"], notes=["zzz.dll not found (for x86) in: C:/d"])
-    assert text.endswith("1. bundled maps for x86\n\nAlso:\n\n* zzz.dll not found (for x86) in: C:/d\n")
+    source, note = "maps.json: 3 relevant entries (3 new)", "zzz.dll not found (for x86) in: C:/d"
+    text = plan_markdown(_plan(), sources=[source], notes=[note])
+    assert text.endswith(f"1. {source}\n\nAlso:\n\n* {note}\n")
     only_notes = plan_markdown(_plan(), notes=["module alias a = b: 3 entries"])
     assert "## Sources\n\nAlso:" in only_notes and "In order of precedence" not in only_notes
     assert plan_text(_plan(), notes=["n1"]).endswith("note: n1\n")
 
 
 def test_a_few_conflicts_are_listed_without_a_tail():
-    text = plan_markdown(_plan(), conflicts=[Conflict("ws2_32", 23, "socket", "C:/a.dll", "WSASocketA", "bundled")])
-    assert "| ws2\\_32 | 23 | socket | C:/a.dll | WSASocketA | bundled |" in text and "more." not in text
+    text = plan_markdown(_plan(), conflicts=[Conflict("ws2_32", 23, "socket", "C:/a.dll", "WSASocketA", "vendor.lib")])
+    assert "| ws2\\_32 | 23 | socket | C:/a.dll | WSASocketA | vendor.lib |" in text and "more." not in text
 
 
 def test_count_imports_counts_module_and_ordinal_pairs():

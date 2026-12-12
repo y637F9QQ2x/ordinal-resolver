@@ -68,12 +68,14 @@ class ImportTable:
 
 
 class _State:
-    __slots__ = ("thunks", "warnings", "dropped")
+    __slots__ = ("thunks", "warnings", "dropped", "entries")
 
     def __init__(self, initial: Tuple[str, ...]) -> None:
         self.thunks: List[ImportThunk] = []
         self.warnings: List[str] = []
         self.dropped = 0
+        #: Lookup-table entries read over all descriptors, rejected ones included (the work budget).
+        self.entries = 0
         for item in initial:
             self.warn(item)
 
@@ -104,12 +106,15 @@ def _walk(space: _AddressSpace, state: _State, module: str, lookup_rva: int, iat
           delayed: bool) -> None:
     fmt = "<I" if size == 4 else "<Q"
     for index in range(MAX_THUNKS):
-        if len(state.thunks) >= MAX_THUNKS:
+        if state.entries >= MAX_THUNKS:
             state.warn(f"more than {MAX_THUNKS} imported functions; the rest are not read")
             return
         value = struct.unpack(fmt, space.read(lookup_rva + size * index, size, f"{module} import lookup table"))[0]
         if value == 0:
             return
+        # Every entry counts, also one rejected below, so a table of bad entries shared by
+        # many descriptors cannot multiply the work.
+        state.entries += 1
         try:
             ordinal = _thunk_ordinal(value, size)
         except ParseError as exc:

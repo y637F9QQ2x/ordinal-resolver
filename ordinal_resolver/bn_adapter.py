@@ -16,22 +16,20 @@ import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
 
 from .core.errors import ParseError
 from .core.import_lib import is_import_library
-from .core.map_sources import SOURCE_SUFFIXES, load_map_source, source_kind
+from .core.map_sources import SOURCE_SUFFIXES, source_kind
 from .core.names import PE_EXTENSIONS, loader_raw_name, normalize_arch, normalize_module_name
 from .core.ordinal_map import (
     Conflict,
     MapDocument,
     OrdinalMap,
-    load_bundled_maps,
     ordinal_forwarders,
-    read_limited,
-    save_map_file,
     table_from_export_directory,
 )
 from .core.pdb import MAX_PDB_BYTES, CodeView, pdb_matches, read_codeview, read_pdb, table_with_pdb
@@ -40,6 +38,7 @@ from .core.pe_imports import ImportThunk, parse_import_table
 from .core.planner import FOLDED_REPORT, ImportSymbol, RenameAction, RenamePlan, build_plan, modules_of
 from .core.report import COMMENT_PREFIX, comment_for, group_unresolved, tag_text
 from .core.results import STATUS_RENAMED, ApplyResult, RevertResult, action_key
+from .map_files import load_map_source, read_limited, save_map_file
 
 __all__ = [
     "ApplyResult",
@@ -53,6 +52,9 @@ __all__ = [
     "Outcome",
     "PLACEHOLDER_SYMBOL_TYPES",
     "RevertResult",
+    "STATE_FORMAT",
+    "STATE_KEY",
+    "STATE_VERSION",
     "TAGS_KEY",
     "TAG_TYPE",
     "ViewSymbol",
@@ -84,10 +86,17 @@ __all__ = [
 ]
 
 LOGGER = "Ordinal Resolver"
+#: The per-view state: ``{"format": STATE_FORMAT, "version": STATE_VERSION, "renames": [...], "tags": [...],
+#: "type_libraries": [...]}`` (renames done, addresses tagged, platform type libraries attached).
+STATE_KEY = "ordinal_resolver.state"
+STATE_FORMAT = "ordinal-resolver-state"
+STATE_VERSION = 1
+#: Keys of earlier builds (state version 0), read when STATE_KEY is absent and removed on the next write.
 METADATA_KEY = "ordinal_resolver.renames"
 TAGS_KEY = "ordinal_resolver.tags"
 #: Names of the platform type libraries Ordinal Resolver attached to the view (Binary Ninja cannot detach them).
 LIBRARIES_KEY = "ordinal_resolver.type_libraries"
+_LEGACY_KEYS = MappingProxyType({"renames": METADATA_KEY, "tags": TAGS_KEY, "type_libraries": LIBRARIES_KEY})
 TAG_TYPE = "Unresolved Ordinal Import"
 TAG_ICON = "\U0001F522"  # "input numbers" emoji
 #: Symbol kinds that can carry an import placeholder: the IAT slot and extern symbol the PE loader creates,
@@ -98,6 +107,8 @@ MAX_DLL_BYTES = 256 * 1024 * 1024
 MAX_MAP_FILES = 256
 MAX_RECORDS_TEXT = 32 * 1024 * 1024
 MAX_DIRECTORY_ENTRIES = 100_000
+#: Most modules a DLL is looked up for in one run (map files still cover every module).
+MAX_DLL_MODULES = 1024
 MAX_FORWARDER_DEPTH = 8
 MAX_PROJECT_FILES = 100_000
 #: Larger files are not read to find out which imports are made by ordinal.
@@ -112,7 +123,6 @@ def log(level: str, text: str) -> None:
 
 @dataclass(frozen=True)
 class Options:
-    use_bundled: bool = True
     map_paths: Tuple[str, ...] = ()
     dll_search_paths: Tuple[str, ...] = ()
     apply_types: bool = True
@@ -144,7 +154,8 @@ class MapSources:
     notes: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     conflicts: List[Conflict] = field(default_factory=list)
-    #: The bundled (build-stable) names, used to check names Binary Ninja assigned itself.
+    #: The names of the configured map files, import libraries and .def files (for the modules of the view's
+    #: imports by ordinal), used to check names Binary Ninja assigned itself; None when none is configured.
     verify: Optional[OrdinalMap] = None
 
 
@@ -154,6 +165,8 @@ class Outcome:
     sources: MapSources
     applied: Optional[ApplyResult] = None
     already_renamed: int = 0
+    #: Cancelled before the rename step: nothing was planned or changed.
+    cancelled: bool = False
 
 
 # ---------------------------------------------------------------------------------------------- one task per view
@@ -486,42 +499,64 @@ def placeholder_modules(bv: Any) -> List[str]:
 # ---------------------------------------------------------------------------------------------- ordinal maps
 
 
-def find_dll(directory: str, module: str, file_names: Sequence[str] = ()) -> Optional[str]:
+def _base_name(name: str) -> str:
+    """Last component of a Windows or POSIX path on every OS (``os.path.basename`` keeps backslashes on POSIX)."""
+    return name.strip().replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _directory_listing(directory: str) -> Dict[str, Tuple[str, str]]:
+    """``lower-case name -> (name, path)`` of the files in ``directory``.
+
+    Empty when the directory cannot be listed or holds more than
+    ``MAX_DIRECTORY_ENTRIES`` entries.  Directory iteration order is file-system
+    dependent (alphabetical on NTFS, hash order on ext4), so the result must not
+    depend on it: among case variants of one name (case-sensitive file systems)
+    the smallest name wins.
+    """
+    found: Dict[str, Tuple[str, str]] = {}
+    try:
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= MAX_DIRECTORY_ENTRIES:
+                    return {}
+                lowered = entry.name.lower()
+                if lowered in found and found[lowered][0] <= entry.name:
+                    continue
+                if entry.is_file():
+                    found[lowered] = (entry.name, entry.path)
+    except OSError:
+        return {}
+    return found
+
+
+def find_dll(directory: str, module: str, file_names: Sequence[str] = (),
+             listings: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None) -> Optional[str]:
     """Path of the DLL for ``module`` in ``directory`` (case-insensitive), or None.
 
     The import's own file names (``file_names``, e.g. "WINSPOOL.DRV") are
     tried first, then ``<module>`` with every PE extension the loader accepts.
     A case-insensitive match needs a directory listing, which is skipped for a
-    directory with more than ``MAX_DIRECTORY_ENTRIES`` entries.
+    directory with more than ``MAX_DIRECTORY_ENTRIES`` entries.  ``listings``
+    caches the listings across calls (``directory -> listing``), so a run that
+    looks for many modules lists each directory at most once.
     """
     if not module or not os.path.isdir(directory):
         return None
     wanted: List[str] = []
     for name in list(file_names) + [module + extension for extension in PE_EXTENSIONS]:
-        base = os.path.basename(name) if isinstance(name, str) else ""
+        base = _base_name(name) if isinstance(name, str) else ""
         if base and normalize_module_name(base) == module and base.lower() not in wanted:
             wanted.append(base.lower())
     for name in wanted:
         direct = os.path.join(directory, name)
         if os.path.isfile(direct):
             return direct
-    # Directory iteration order is file-system dependent (alphabetical on NTFS,
-    # hash order on ext4), so the result must not depend on it: a directory
-    # larger than the cap is not scanned at all, and among case variants of
-    # one name (case-sensitive file systems) the smallest name wins.
-    found: Dict[str, Tuple[str, str]] = {}
-    try:
-        with os.scandir(directory) as entries:
-            for index, entry in enumerate(entries):
-                if index >= MAX_DIRECTORY_ENTRIES:
-                    return None
-                lowered = entry.name.lower()
-                if lowered not in wanted or (lowered in found and found[lowered][0] <= entry.name):
-                    continue
-                if entry.is_file():
-                    found[lowered] = (entry.name, entry.path)
-    except OSError:
-        return None
+    if listings is None:
+        found = _directory_listing(directory)
+    else:
+        if directory not in listings:
+            listings[directory] = _directory_listing(directory)
+        found = listings[directory]
     for name in wanted:
         if name in found:
             return found[name][1]
@@ -559,12 +594,15 @@ def iter_map_files(paths: Sequence[str], warnings: Optional[List[str]] = None) -
 
 @dataclass(frozen=True)
 class DllInfo:
-    """A DLL read from disk: its export directory and the module names it answers to."""
+    """A DLL read from disk: its export directory and the module names it answers to.
+
+    The file's bytes are not kept: once the export directory is parsed they
+    are not needed, and a run may inspect many DLLs of up to MAX_DLL_BYTES.
+    """
 
     path: str
     directory: ExportDirectory
     modules: Tuple[str, ...]
-    data: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def arch(self) -> str:
@@ -573,14 +611,13 @@ class DllInfo:
 
 def inspect_dll(path: str, extra_modules: Sequence[str] = ()) -> DllInfo:
     """Read a DLL; it answers to its file name, its export-directory name and ``extra_modules``."""
-    data = read_limited(path, MAX_DLL_BYTES)
-    directory = parse_export_directory(data)
+    directory = parse_export_directory(read_limited(path, MAX_DLL_BYTES))
     modules: List[str] = []
     for module in [os.path.basename(path), directory.dll_name or ""] + list(extra_modules):
         normalized = normalize_module_name(module)
         if normalized and normalized not in modules:
             modules.append(normalized)
-    return DllInfo(path, directory, tuple(modules), data)
+    return DllInfo(path, directory, tuple(modules))
 
 
 def _dll_map(info: DllInfo, origin: str, wanted: Optional[Set[str]] = None,
@@ -656,22 +693,23 @@ def _binary_locations(bv: Any) -> Tuple[List[str], Dict[str, str]]:
             name = getattr(project_file, "name", None)
             path = _project_file_path(project_file)
             if isinstance(name, str) and name and path:
-                files.setdefault(os.path.basename(name).lower(), path)
+                files.setdefault(_base_name(name).lower(), path)
     return directories, files
 
 
 def _dll_candidates(module: str, options: Options, file_names: Sequence[str], backing: Dict[str, str],
-                    locations: Optional[Tuple[List[str], Dict[str, str]]]) -> Iterator[str]:
-    """Paths that may hold the DLL of ``module``, best first."""
+                    locations: Optional[Tuple[List[str], Dict[str, str]]],
+                    listings: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None) -> Iterator[str]:
+    """Paths that may hold the DLL of ``module``, best first (``listings``: see :func:`find_dll`)."""
     if module in backing:
         yield backing[module]
     if locations is not None:
         directories, project_files = locations
         for directory in directories:
-            found = find_dll(directory, module, file_names)
+            found = find_dll(directory, module, file_names, listings)
             if found is not None:
                 yield found
-        wanted = [os.path.basename(n).lower() for n in file_names] + [module + e for e in PE_EXTENSIONS]
+        wanted = [_base_name(n).lower() for n in file_names] + [module + e for e in PE_EXTENSIONS]
         for name in wanted:
             if name in project_files:
                 yield project_files[name]
@@ -679,7 +717,7 @@ def _dll_candidates(module: str, options: Options, file_names: Sequence[str], ba
     for directory in options.dll_search_paths:
         if not isinstance(directory, str) or not directory.strip():
             continue
-        found = find_dll(os.path.expanduser(directory.strip()), module, file_names)
+        found = find_dll(os.path.expanduser(directory.strip()), module, file_names, listings)
         if found is not None:
             yield found
 
@@ -747,17 +785,33 @@ def probe_source(path: str) -> Tuple[Tuple[str, ...], str]:
     return tuple(load_map_source(path).modules()), ""
 
 
+class _Cancelled(Exception):
+    """The user cancelled while the maps were loading (raised by :func:`load_maps`, handled by :func:`resolve_view`)."""
+
+
+def _check_stop(should_stop: Optional[Callable[[], bool]]) -> None:
+    if should_stop is not None and should_stop():
+        raise _Cancelled()
+
+
 def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optional[str] = None, *,
               dll_module: str = "", allow_arch_mismatch: bool = False,
-              verify_modules: Sequence[str] = ()) -> MapSources:
+              verify_modules: Sequence[str] = (), should_stop: Optional[Callable[[], bool]] = None) -> MapSources:
     """Ordinal maps for ``modules``.
 
-    Earlier sources win: the chosen file, map files, a DLL for each module
-    (a project file backing the import, then -- when enabled -- the analysed
-    file's directory and project, then the DLL search paths), and the bundled
-    maps.  A DLL whose architecture differs from the view's is skipped.
-    Module aliases and ordinal-only exports forwarded by ordinal are resolved
-    last.
+    Earlier sources win: the chosen file, map files, and a DLL for each
+    module (a project file backing the import, then -- when enabled -- the
+    analysed file's directory and project, then the DLL search paths).  No
+    maps are bundled.  A DLL whose architecture differs from the view's is
+    skipped.  Module aliases and ordinal-only exports forwarded by ordinal are
+    resolved last.  DLLs are looked up for at most ``MAX_DLL_MODULES`` modules
+    (in sorted order).  ``should_stop`` is polled before each map file, module
+    and DLL candidate; when it returns True, the private ``_Cancelled``
+    exception ends the load.
+
+    The map files (``Options.map_paths``) also give ``MapSources.verify`` for
+    ``modules`` and ``verify_modules``: names Binary Ninja assigned to imports
+    by ordinal are checked against it.
     """
     sources = MapSources()
     arch = view_arch(bv)
@@ -779,6 +833,7 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
 
     map_documents: List[Tuple[str, MapDocument]] = []
     for path in iter_map_files(options.map_paths, sources.errors):
+        _check_stop(should_stop)
         try:
             map_documents.append((path, load_map_source(path)))
         except (OSError, ParseError) as exc:
@@ -791,9 +846,18 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
     dll_parts: List[Tuple[OrdinalMap, Callable[[int, int], str]]] = []
     notes: List[str] = []
     cache: Dict[str, Optional[DllInfo]] = {}
-    for module in sorted(wanted):
+    listings: Dict[str, Dict[str, Tuple[str, str]]] = {}
+    dll_modules = sorted(wanted)
+    if len(dll_modules) > MAX_DLL_MODULES:
+        notes.append(f"{len(dll_modules)} modules to name; DLLs were looked up for the first {MAX_DLL_MODULES} "
+                     f"(alphabetically) only, the maps cover them all")
+        dll_modules = dll_modules[:MAX_DLL_MODULES]
+    for module in dll_modules:
+        _check_stop(should_stop)
         used = None
-        for candidate in _dll_candidates(module, options, import_files.get(module, []), backing, locations):
+        for candidate in _dll_candidates(module, options, import_files.get(module, []), backing, locations,
+                                         listings):
+            _check_stop(should_stop)
             if candidate not in cache:
                 try:
                     cache[candidate] = inspect_dll(candidate)
@@ -824,6 +888,8 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
 
     wanted |= {normalize_module_name(target.module) for _m, _o, target, _org in pending
                if normalize_module_name(target.module)}
+    checked = wanted | {normalize_module_name(m) for m in verify_modules if normalize_module_name(m)}
+    verify = OrdinalMap()
     for path, document in map_documents:
         part = document.ordinal_map(arch, wanted, origin=path)
         if not len(part) and not part.candidate_count():
@@ -832,18 +898,10 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
                 sources.errors.append(f"{path} has tables for {'/'.join(arches)} only; none applies to this "
                                       f"{arch or 'unknown-architecture'} view")
         parts.append((part, lambda relevant, new, p=path: f"{p}: {relevant} relevant entries ({new} new)"))
+        verify.update_from(document.ordinal_map(arch, checked, origin=path))
+    if map_documents:
+        sources.verify = verify
     parts += dll_parts
-
-    bundled: Optional[OrdinalMap] = None
-    if options.use_bundled:
-        try:
-            bundled = load_bundled_maps(arch, wanted | {normalize_module_name(m) for m in verify_modules})
-        except (OSError, ParseError) as exc:
-            sources.errors.append(f"bundled maps: {exc}")
-        else:
-            sources.verify = bundled
-            parts.append((bundled.subset(wanted), lambda count, new, a=arch:
-                          f"bundled maps for {a or 'unknown architecture'}: {count} relevant entries ({new} new)"))
 
     for part, describe in parts:
         relevant = part.subset(wanted)
@@ -1186,11 +1244,18 @@ def _relink(bv: Any, record: Dict[str, Any], location: Any, raw: str) -> bool:
     return True
 
 
-def _load_json_metadata(bv: Any, key: str) -> Any:
+_ABSENT = object()
+
+
+def _query_metadata(bv: Any, key: str) -> Any:
+    """The metadata stored under ``key``, or ``_ABSENT``."""
     try:
-        raw = bv.query_metadata(key)
+        return bv.query_metadata(key)
     except Exception:  # noqa: BLE001 - KeyError when absent
-        return None
+        return _ABSENT
+
+
+def _parse_json_text(raw: Any) -> Any:
     if not isinstance(raw, str) or len(raw) > MAX_RECORDS_TEXT:
         return None
     try:
@@ -1199,17 +1264,94 @@ def _load_json_metadata(bv: Any, key: str) -> Any:
         return None
 
 
-def _load_records(bv: Any) -> List[Dict[str, Any]]:
-    records = _load_json_metadata(bv, METADATA_KEY)
-    if not isinstance(records, list):
+def _load_json_metadata(bv: Any, key: str) -> Any:
+    raw = _query_metadata(bv, key)
+    return None if raw is _ABSENT else _parse_json_text(raw)
+
+
+def _state(bv: Any) -> Tuple[Dict[str, Any], bool]:
+    """(the stored parts of the per-view state, whether this build may write the state).
+
+    ``STATE_KEY`` holds ``{"format": STATE_FORMAT, "version": 1, "renames": [...],
+    "tags": [...], "type_libraries": [...]}``.  Without it, the three keys of
+    earlier builds (version 0) are read.  A damaged state reads as empty.  A
+    state of another version is neither read nor overwritten.
+    """
+    raw = _query_metadata(bv, STATE_KEY)
+    if raw is _ABSENT:
+        return {part: _load_json_metadata(bv, key) for part, key in _LEGACY_KEYS.items()}, True
+    value = _parse_json_text(raw)
+    if not isinstance(value, dict) or value.get("format") != STATE_FORMAT:
+        return {}, True
+    version = value.get("version")
+    if isinstance(version, int) and not isinstance(version, bool) and version == STATE_VERSION:
+        return {part: value.get(part) for part in _LEGACY_KEYS}, True
+    log("warn", f"the per-view state {STATE_KEY} has version {str(version)[:16]!r}, which this version of "
+                f"Ordinal Resolver does not know; it is neither read nor changed")
+    return {}, False
+
+
+def _valid_records(value: Any) -> List[Dict[str, Any]]:
+    if not isinstance(value, list):
         return []
     valid = []
-    for record in records:
+    for record in value:
         if (isinstance(record, dict) and isinstance(record.get("address"), int)
                 and isinstance(record.get("new"), str) and isinstance(record.get("old"), str)
                 and isinstance(record.get("kind"), str)):
             valid.append(record)
     return valid
+
+
+def _valid_tags(value: Any) -> List[int]:
+    if not isinstance(value, list):
+        return []
+    return sorted({a for a in value if isinstance(a, int) and not isinstance(a, bool) and a >= 0})
+
+
+def _valid_libraries(value: Any) -> List[str]:
+    if not isinstance(value, list):
+        return []
+    return sorted({name for name in value if isinstance(name, str) and name})
+
+
+def _remove_metadata_if_present(bv: Any, key: str) -> None:
+    if _query_metadata(bv, key) is _ABSENT:
+        return
+    try:
+        bv.remove_metadata(key)
+    except Exception:  # noqa: BLE001 - nothing stored after all
+        pass
+
+
+def _store_state(bv: Any, **parts: List[Any]) -> None:
+    """Replace ``parts`` ("renames", "tags", "type_libraries") of the per-view state, keeping the others.
+
+    The state is written under ``STATE_KEY`` (removed when every part is
+    empty), and the keys of earlier builds are removed, so the state lives in
+    one place.  A state of another version is left as it is.
+    """
+    current, writable = _state(bv)
+    if not writable:
+        return
+    merged: Dict[str, List[Any]] = {
+        "renames": _valid_records(current.get("renames")),
+        "tags": _valid_tags(current.get("tags")),
+        "type_libraries": _valid_libraries(current.get("type_libraries")),
+    }
+    merged.update(parts)
+    if any(merged.values()):
+        state = {"format": STATE_FORMAT, "version": STATE_VERSION}
+        state.update(merged)
+        bv.store_metadata(STATE_KEY, json.dumps(state, sort_keys=True, separators=(",", ":")))
+    else:
+        _remove_metadata_if_present(bv, STATE_KEY)
+    for key in _LEGACY_KEYS.values():
+        _remove_metadata_if_present(bv, key)
+
+
+def _load_records(bv: Any) -> List[Dict[str, Any]]:
+    return _valid_records(_state(bv)[0].get("renames"))
 
 
 def count_records(bv: Any) -> int:
@@ -1222,25 +1364,8 @@ def revertible(bv: Any) -> Tuple[int, int]:
     return len(_load_records(bv)), len(_load_tag_addresses(bv))
 
 
-def _store_json_metadata(bv: Any, key: str, value: List[Any]) -> None:
-    if value:
-        bv.store_metadata(key, json.dumps(value, sort_keys=True, separators=(",", ":")))
-    else:
-        try:
-            bv.remove_metadata(key)
-        except Exception:  # noqa: BLE001 - nothing stored
-            pass
-
-
-def _store_records(bv: Any, records: List[Dict[str, Any]]) -> None:
-    _store_json_metadata(bv, METADATA_KEY, records)
-
-
 def _load_tag_addresses(bv: Any) -> List[int]:
-    value = _load_json_metadata(bv, TAGS_KEY)
-    if not isinstance(value, list):
-        return []
-    return sorted({a for a in value if isinstance(a, int) and not isinstance(a, bool) and a >= 0})
+    return _valid_tags(_state(bv)[0].get("tags"))
 
 
 def _remove_tags(bv: Any, addresses: Sequence[int], errors: List[str]) -> int:
@@ -1316,15 +1441,12 @@ def _retag(bv: Any, wanted: Dict[int, List[str]], result: ApplyResult) -> None:
                 tagged.append(address)
     result.tagged = len(set(tagged))
     if stale or tagged:
-        _store_json_metadata(bv, TAGS_KEY, sorted(set(tagged)))
+        _store_state(bv, tags=sorted(set(tagged)))
         result.retagged = True
 
 
 def _load_libraries(bv: Any) -> List[str]:
-    value = _load_json_metadata(bv, LIBRARIES_KEY)
-    if not isinstance(value, list):
-        return []
-    return sorted({name for name in value if isinstance(name, str) and name})
+    return _valid_libraries(_state(bv)[0].get("type_libraries"))
 
 
 def apply_plan(bv: Any, plan: RenamePlan, view_symbols: Sequence[ViewSymbol], options: Options,
@@ -1398,11 +1520,14 @@ def apply_plan(bv: Any, plan: RenamePlan, view_symbols: Sequence[ViewSymbol], op
                 result.relinked += 1
             records[(action.address, action.kind)] = record
         _retag(bv, wanted, result)
+        changes: Dict[str, List[Any]] = {}
         if plan.actions:
-            _store_records(bv, [records[key] for key in sorted(records)])
+            changes["renames"] = [records[key] for key in sorted(records)]
         if attached_now:
             result.attached_libraries = list(attached_now)
-            _store_json_metadata(bv, LIBRARIES_KEY, sorted(set(_load_libraries(bv)) | set(attached_now)))
+            changes["type_libraries"] = sorted(set(_load_libraries(bv)) | set(attached_now))
+        if changes:
+            _store_state(bv, **changes)
     return result
 
 
@@ -1414,13 +1539,26 @@ def resolve_view(bv: Any, options: Options, *, dll_path: Optional[str] = None, d
                  allow_arch_mismatch: bool = False, dry_run: bool = False,
                  should_stop: Optional[Callable[[], bool]] = None,
                  progress: Optional[Callable[[str], None]] = None) -> Outcome:
-    """Collect placeholders, load maps for their modules, plan, and (unless ``dry_run``) apply."""
+    """Collect placeholders, load maps for their modules, plan, and (unless ``dry_run``) apply.
+
+    ``should_stop`` is polled between the steps, while the maps load and
+    between renames.  Cancelled before the rename step, the outcome has
+    ``cancelled`` set and nothing was changed.
+    """
     def report(text: str) -> None:
         if progress is not None:
             progress(text)
 
+    def stopped() -> bool:
+        return should_stop is not None and bool(should_stop())
+
+    def cancelled() -> Outcome:
+        return Outcome(RenamePlan((), (), 0), MapSources(), None, 0, cancelled=True)
+
     report("collecting import symbols")
     view_symbols = collect_import_symbols(bv)
+    if stopped():
+        return cancelled()
     records = _load_records(bv)
     ours = {(r["address"], r["kind"]) for r in records}
     infos = []
@@ -1434,10 +1572,18 @@ def resolve_view(bv: Any, options: Options, *, dll_path: Optional[str] = None, d
     verify_modules = sorted({normalize_module_name(i.module_hint) for i in infos
                              if i.by_ordinal and normalize_module_name(i.module_hint)})
     report(f"loading ordinal maps for {len(modules)} module(s)")
-    sources = load_maps(bv, modules, options, dll_path, dll_module=dll_module,
-                        allow_arch_mismatch=allow_arch_mismatch, verify_modules=verify_modules)
+    try:
+        sources = load_maps(bv, modules, options, dll_path, dll_module=dll_module,
+                            allow_arch_mismatch=allow_arch_mismatch, verify_modules=verify_modules,
+                            should_stop=should_stop)
+    except _Cancelled:
+        return cancelled()
+    if stopped():
+        return cancelled()
     plan = build_plan(infos, sources.maps, verify=sources.verify, rename_mismatched=options.rename_mismatched,
                       folded=options.folded)
+    if stopped():
+        return cancelled()
     already = _already_renamed(bv, records)
     if dry_run:
         return Outcome(plan, sources, None, already)
@@ -1587,9 +1733,7 @@ def revert(bv: Any) -> RevertResult:
                 result.errors.append(f"{record['new']} at {record['address']:#x}: {exc}")
         result.tags_removed = _remove_tags(bv, tags, result.errors)
         result.libraries_kept = _still_attached(bv, libraries)
-        _store_records(bv, [])
-        _store_json_metadata(bv, TAGS_KEY, [])
-        _store_json_metadata(bv, LIBRARIES_KEY, [])
+        _store_state(bv, renames=[], tags=[], type_libraries=[])
     try:
         bv.update_analysis()
     except Exception:  # noqa: BLE001
@@ -1625,8 +1769,12 @@ def find_matching_pdb(dll_path: str) -> Tuple[Optional[CodeView], Optional[str]]
     directory = os.path.dirname(os.path.abspath(dll_path))
     stem = os.path.splitext(os.path.basename(dll_path))[0]
     for name in dict.fromkeys([codeview.pdb_basename, f"{stem}.pdb"]):
+        # The CodeView name comes from the file: a drive-relative name ("D:evil.pdb"), a stream name
+        # ("x.pdb:s") or ".." must not lead outside the DLL's directory.
+        if not name or name in (".", "..") or ":" in name or not name.isprintable():
+            continue
         candidate = os.path.join(directory, name)
-        if not os.path.isfile(candidate):
+        if os.path.dirname(os.path.abspath(candidate)) != directory or not os.path.isfile(candidate):
             continue
         try:
             if pdb_matches(codeview, read_pdb(read_limited(candidate, MAX_PDB_BYTES))):

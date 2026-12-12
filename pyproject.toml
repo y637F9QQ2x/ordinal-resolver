@@ -1,6 +1,7 @@
+# Ordinal Resolver is a Binary Ninja plugin, not an installable Python distribution.
 [project]
 name = "ordinal-resolver"
-version = "1.0.1"
+version = "1.0.2"
 description = "Binary Ninja helper: resolve PE ordinal imports to names and types"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -15,4 +16,6 @@ source = ["ordinal_resolver"]
 branch = true
 
 [tool.coverage.report]
+include = ["ordinal_resolver/core/*"]
+fail_under = 90
 show_missing = true

@@ -13,6 +13,7 @@ import pytest
 
 from ordinal_resolver.core.byte_reader import ByteReader
 from ordinal_resolver.core.errors import ParseError
+from ordinal_resolver.core.import_lib import def_table, parse_def
 from ordinal_resolver.core.names import is_valid_symbol_name
 from ordinal_resolver.core.ordinal_map import (
     FORMAT,
@@ -281,6 +282,66 @@ def test_fuzz_gunzip_random_bytes():
     with pytest.raises(ParseError):
         gunzip_limited(bomb, 1 << 16)
     assert MAX_JSON_BYTES >= 1 << 20
+
+
+# ------------------------------------------------------------------ module-definition files
+
+_DEF_SEED = b"""; vendor SDK
+LIBRARY "Contoso.Widgets.dll" BASE=0x10000000
+DESCRIPTION 'widgets'
+EXPORTS
+    WidgetCreate        @1
+    WidgetDestroy @ 2 NONAME
+    WidgetAlias=WidgetCreate @3 PRIVATE
+    "Quoted Name" @4 DATA
+    Version @5
+    NoOrdinal
+    Forwarded = OTHER.Thing @6 NONAME
+    exported == internal @7
+STACKSIZE 0x1000
+"""
+_DEF_PIECES = [b"LIBRARY", b"NAME", b"EXPORTS", b"IMPORTS", b"SECTIONS", b"VERSION", b"DATA", b"NONAME", b"PRIVATE",
+               b"CONSTANT", b"@", b"=", b"==", b'"', b"'", b";", b"\n", b"\r\n", b"\r", b" ", b"\t", b"\0", b"\xe9",
+               b"\xff", b"\xef\xbb\xbf", b"\x1c", b"\xc2\x85", b"name", b"x.dll", b"@ 65535", b"@0"]
+
+
+def _def_mutation(rng: random.Random, text: bytearray) -> bytearray:
+    position = rng.randrange(len(text) + 1)
+    choice = rng.random()
+    if choice < 0.3:
+        text[position:position] = rng.choice(_DEF_PIECES)
+    elif choice < 0.5:
+        ordinal = rng.choice([0, 1, 7, 65535, 65536, 70000, 99999, 123456, rng.randint(0, 70000)])
+        entry = (b"\n " + rng.choice([b"f", b'"q q"', b"a=b", b"a == b", b"x", b"?Fn@@YAXXZ", b'"\x01"']) +
+                 rng.choice([b" @", b"@", b" @ "]) + str(ordinal).encode() +
+                 rng.choice([b"", b" NONAME", b" DATA", b" PRIVATE", b" BOGUS", b" ; c"]))
+        text[position:position] = entry
+    elif choice < 0.7 and text:
+        del text[position:position + rng.randint(1, 16)]
+    elif choice < 0.85 and text:
+        text[min(position, len(text) - 1)] = rng.randrange(256)
+    else:
+        text = text[: rng.randrange(len(text) + 1)]
+    return text
+
+
+def test_fuzz_def_parser():
+    rng = random.Random(42)
+    parsed = 0
+    for _ in range(2500):
+        text = bytearray(_DEF_SEED)
+        for _ in range(rng.randint(1, 8)):
+            text = _def_mutation(rng, text)
+        try:
+            library, entries = parse_def(bytes(text))
+        except ParseError:
+            continue
+        parsed += 1
+        assert isinstance(library, str)
+        assert all(1 <= ordinal <= 65535 and is_valid_symbol_name(name) for ordinal, name in entries.items())
+        table = def_table(bytes(text), "fallback")
+        assert table.arch == "any" and table.module and dict(table.ordinals) == entries
+    assert parsed > 200  # the corpus keeps a good share of valid files
 
 
 # ------------------------------------------------------------------ symbol names, forwarders, planner

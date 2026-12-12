@@ -209,7 +209,15 @@ class PluginCommand:
 
 
 class Settings:
-    """Dict-backed settings shared by every instance; values are kept per (key, resource)."""
+    """Dict-backed settings shared by every instance; values are kept per (key, resource).
+
+    Like the real schema, a setting may list deprecated keys under ``"aliases"``.
+    As Binary Ninja 6.0 does, registering such a setting moves a value stored
+    under an alias (for example in a settings file written by an older plugin
+    version, see :meth:`load_stored`) to the new key, unless the new key already
+    has one; a value loaded after the registration under an alias is stored
+    under the new key too.
+    """
 
     _groups: Dict[str, str] = {}
     _schema: Dict[str, Dict[str, Any]] = {}
@@ -223,6 +231,16 @@ class Settings:
         cls._groups = {}
         cls._schema = {}
         cls._values = {}
+
+    @classmethod
+    def load_stored(cls, key: str, value: Any, resource: Any = None) -> None:
+        """Test helper (not in the real API): a value as a settings file or database holds it, under any key,
+        registered or not -- for example a key of an older plugin version."""
+        for registered, props in cls._schema.items():
+            if key in props.get("aliases", []):
+                key = registered
+                break
+        cls._values[(key, cls._resource_id(resource))] = copy.deepcopy(value)
 
     def register_group(self, group: str, title: str) -> bool:
         self._groups[group] = title
@@ -240,7 +258,14 @@ class Settings:
             raise ValueError(f"setting {key} has an invalid type")
         if props["type"] == "array" and props.get("elementType") != "string":
             raise ValueError(f"array setting {key} needs elementType 'string'")
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(a, str) and "." in a and a != key for a in aliases):
+            raise ValueError(f"setting {key} has invalid aliases")
         self._schema[key] = props
+        for alias in aliases:
+            for stored, scope in [k for k in self._values if k[0] == alias]:
+                value = self._values.pop((stored, scope))
+                self._values.setdefault((key, scope), value)
         return True
 
     def contains(self, key: str) -> bool:

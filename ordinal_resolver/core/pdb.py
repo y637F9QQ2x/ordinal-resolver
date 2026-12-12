@@ -53,6 +53,8 @@ _DEBUG_TYPE_CODEVIEW = 2
 _DEBUG_ENTRY_SIZE = 28
 _MAX_DEBUG_ENTRIES = 64
 _MAX_PUBLIC_NAME = 8192
+#: Longest PDB path read from a CodeView record (a longer, unterminated name is cut).
+_MAX_PDB_NAME = 4096
 _BLOCK_SIZES = (512, 1024, 2048, 4096, 8192, 16384, 32768)
 
 
@@ -103,7 +105,8 @@ def read_codeview(data: Union[BytesLike, ByteReader]) -> Optional[CodeView]:
         (_chars, _stamp, _major, _minor, kind, data_size, _addr, pointer) = struct.unpack_from("<IIHHIIII", raw, offset)
         if kind != _DEBUG_TYPE_CODEVIEW or data_size < 24 or not reader.has(pointer, data_size):
             continue
-        record = reader.read(pointer, data_size, "CodeView record")
+        # Only the header and a path-sized name are needed, however large the record claims to be.
+        record = reader.read(pointer, min(data_size, 24 + _MAX_PDB_NAME + 1), "CodeView record")
         if record[:4] != b"RSDS":
             continue
         guid = uuid.UUID(bytes_le=record[4:20])
@@ -143,12 +146,19 @@ class Msf:
             self.streams.append((size, stream_blocks))
 
     def _gather(self, blocks: Tuple[int, ...], size: int) -> bytes:
-        parts = []
+        # A block may appear only once per stream: repeats would let a tiny file expand without
+        # limit, while distinct in-file blocks keep every stream no larger than the input.
+        seen = set()
+        out = bytearray()
         for block in blocks:
             if block >= self.block_count:
                 raise ParseError("MSF block index out of range")
-            parts.append(self.reader.read(block * self.block_size, self.block_size, "MSF block"))
-        return b"".join(parts)[:size]
+            if block in seen:
+                raise ParseError(f"MSF block {block} is used twice in one stream")
+            seen.add(block)
+            out += self.reader.read(block * self.block_size, self.block_size, "MSF block")
+        del out[size:]
+        return bytes(out)
 
     def stream(self, index: int) -> bytes:
         if index >= len(self.streams):
@@ -244,13 +254,12 @@ def pdb_matches(codeview: CodeView, pdb: PdbInfo) -> bool:
 
 def group_publics(publics: List[PublicSymbol], machine: int) -> Dict[int, List[str]]:
     """Undecorated public names per RVA, in symbol order, without duplicates."""
-    by_rva: Dict[int, List[str]] = {}
+    # Dicts keep insertion order: the first occurrence of each name stays first, in constant time.
+    by_rva: Dict[int, Dict[str, None]] = {}
     for symbol in publics:
         name = undecorate_c_name(symbol.name, machine)
-        bucket = by_rva.setdefault(symbol.rva, [])
-        if name not in bucket:
-            bucket.append(name)
-    return by_rva
+        by_rva.setdefault(symbol.rva, {}).setdefault(name, None)
+    return {rva: list(names) for rva, names in by_rva.items()}
 
 
 def name_ordinal_only_exports(directory: ExportDirectory, publics: List[PublicSymbol],
@@ -265,10 +274,19 @@ def name_ordinal_only_exports(directory: ExportDirectory, publics: List[PublicSy
     by_rva = group_publics(publics, directory.machine)
     names: Dict[int, str] = {}
     candidates: Dict[int, Tuple[str, ...]] = {}
+    found_by_rva: Dict[int, List[str]] = {}
     for entry in directory.entries:
         if entry.name is not None or entry.ordinal in named or entry.is_forwarder or entry.ordinal in names:
             continue
-        found = [name for name in by_rva.get(entry.rva, []) if name not in exported and is_valid_symbol_name(name)]
+        found = found_by_rva.get(entry.rva)
+        if found is None:
+            found = []
+            for name in by_rva.get(entry.rva, []):
+                if name not in exported and is_valid_symbol_name(name):
+                    found.append(name)
+                    if len(found) > MAX_CANDIDATES:
+                        break  # too many for either outcome below
+            found_by_rva[entry.rva] = found
         if len(found) == 1:
             names[entry.ordinal] = found[0]
         elif 2 <= len(found) <= MAX_CANDIDATES:

@@ -5,11 +5,12 @@ import pytest
 
 from ordinal_resolver import bn_adapter as adapter
 from ordinal_resolver import plugin
-from ordinal_resolver.core.ordinal_map import load_map_file
 from ordinal_resolver.core.report import _cell
+from ordinal_resolver.map_files import load_map_file
 from pdb_synth import GUID, archive, build_pdb, member, public, short_import
 from pe_synth import TEXT_RVA, Export, build_pe, named
 from fake_views import EXTERN, IAT, make_view
+from sample_maps import path as sample_map
 
 RESOLVE = "Ordinal Resolver\\Resolve Ordinal Imports"
 USING_DLL = "Ordinal Resolver\\Resolve Ordinal Imports Using DLL..."
@@ -23,6 +24,13 @@ def registered(monkeypatch):
     monkeypatch.setattr(plugin, "_REGISTERED", False)
     plugin.register()
     return {c["name"]: c for c in bn.PluginCommand.registered}
+
+
+@pytest.fixture
+def configured(registered):
+    """Registered, with the synthetic sample map in 'Extra ordinal maps' (no maps are bundled)."""
+    bn.Settings().set_string_list("ordinal_resolver.mapPaths", [sample_map()])
+    return registered
 
 
 @pytest.fixture
@@ -45,32 +53,96 @@ def logged(text, level=None):
 
 def test_register_settings_and_defaults(registered):
     settings = bn.Settings()
+    assert plugin.SETTINGS_GROUP == "ordinal_resolver" and settings._groups == {"ordinal_resolver": "Ordinal Resolver"}
     for name, props in plugin.SETTINGS:
-        assert settings.contains(f"{plugin.SETTINGS_GROUP}.{name}")
+        assert settings.contains(f"ordinal_resolver.{name}")
+        assert not settings.contains(f"ordinalResolver.{name}")  # the old group is not shown a second time
         assert props["description"] and props["title"]
+        # The key of version 1.0.1 and earlier stays readable through the schema's "aliases" property.
+        assert settings._schema[f"ordinal_resolver.{name}"]["aliases"] == [f"ordinalResolver.{name}"]
     assert plugin.read_options() == adapter.Options()
-    assert "DLLs, among them ws2_32" in dict(plugin.SETTINGS)["useBundledMaps"]["description"]
+    assert [name for name, _props in plugin.SETTINGS] == [
+        "mapPaths", "dllSearchPaths", "searchNextToBinary", "moduleAliases", "applyTypes", "addComments", "addTags",
+        "foldedOrdinals", "renameMismatched", "autoResolve", "showReport"]
+    assert "No maps are bundled" in dict(plugin.SETTINGS)["mapPaths"]["description"]
+
+
+def test_settings_saved_by_earlier_versions_are_carried_over(monkeypatch):
+    # Version 1.0.1 stored its settings under ordinalResolver.<setting>; they must survive the rename.
+    view = make_view()
+    bn.Settings.load_stored("ordinalResolver.mapPaths", [sample_map()])
+    bn.Settings.load_stored("ordinalResolver.autoResolve", True)
+    bn.Settings.load_stored("ordinalResolver.foldedOrdinals", "first")
+    bn.Settings.load_stored("ordinalResolver.applyTypes", False, view)  # a per-view value in a database
+    bn.Settings.load_stored("ordinalResolver.useBundledMaps", False)  # a setting that no longer exists
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin.register()
+    options = plugin.read_options(view)
+    assert options.map_paths == (sample_map(),) and options.folded == "first" and options.apply_types is False
+    assert plugin.read_options().apply_types is True  # the per-view value stays with its view
+    (callback,) = bn.BinaryViewType.initial_analysis_callbacks
+    callback(view)  # 'Resolve automatically' and 'Extra ordinal maps' kept their values: the view is resolved
+    assert view.get_symbol_at(IAT).raw_name == "socket" and view.get_data_var_at(IAT) is None  # untyped, per view
+    # A value saved under the new key wins over the old one; adding a map keeps the old list.
+    settings = bn.Settings()
+    settings.set_string_list("ordinal_resolver.mapPaths", settings.get_string_list("ordinal_resolver.mapPaths")
+                             + ["new.json"])
+    assert plugin.read_options().map_paths == (sample_map(), "new.json")
+    settings.set_string("ordinal_resolver.foldedOrdinals", "report")
+    assert plugin.read_options().folded == "report"
+    # Like Binary Ninja, the stored values now live under the new keys only.
+    assert not [key for key, _scope in bn.Settings._values if key.startswith("ordinalResolver.")
+                and key != "ordinalResolver.useBundledMaps"]
+
+
+def test_old_keys_met_after_registration_are_carried_over_too(registered):
+    # A database (resource scope) or project opened later may still hold values under the old keys.
+    view = make_view()
+    bn.Settings.load_stored("ordinalResolver.addTags", False, view)
+    bn.Settings.load_stored("ordinalResolver.dllSearchPaths", ["dlls"])
+    options = plugin.read_options(view)
+    assert options.add_tags is False and options.dll_search_paths == ("dlls",)
+    assert plugin.read_options().add_tags is True
+
+
+def test_a_value_under_the_new_key_wins_over_the_old_one(monkeypatch):
+    bn.Settings.load_stored("ordinalResolver.showReport", False)
+    bn.Settings.load_stored("ordinal_resolver.showReport", True)
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin.register()
+    assert plugin.read_options().show_report is True
+
+
+def test_registering_twice_changes_nothing(monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    plugin.register()
+    settings = bn.Settings()
+    settings.set_bool("ordinal_resolver.addTags", False)
+    schema = dict(settings._schema)
+    plugin._register_settings()
+    plugin.register()
+    assert settings._schema == schema and settings.get_bool("ordinal_resolver.addTags") is False
+    assert len(bn.PluginCommand.registered) == len(plugin._COMMANDS)
 
 
 def test_options_follow_settings(registered):
     settings = bn.Settings()
     bv = make_view()
-    settings.set_bool("ordinalResolver.useBundledMaps", False)
-    settings.set_bool("ordinalResolver.applyTypes", False, bv)
-    settings.set_string_list("ordinalResolver.mapPaths", ["a.json", " ", ""])
-    settings.set_string_list("ordinalResolver.dllSearchPaths", ["C:/dlls"])
-    settings.set_string_list("ordinalResolver.moduleAliases", ["ws2_old = ws2_32", "broken", "=x"])
-    settings.set_string("ordinalResolver.foldedOrdinals", "first")
+    settings.set_bool("ordinal_resolver.applyTypes", False, bv)
+    settings.set_string_list("ordinal_resolver.mapPaths", ["a.json", " ", ""])
+    settings.set_string_list("ordinal_resolver.dllSearchPaths", ["C:/dlls"])
+    settings.set_string_list("ordinal_resolver.moduleAliases", ["ws2_old = ws2_32", "broken", "=x"])
+    settings.set_string("ordinal_resolver.foldedOrdinals", "first")
     for key in ("addTags", "searchNextToBinary", "renameMismatched"):
-        settings.set_bool(f"ordinalResolver.{key}", key != "addTags")
+        settings.set_bool(f"ordinal_resolver.{key}", key != "addTags")
     options = plugin.read_options(bv)
-    assert options.use_bundled is False and options.apply_types is False and options.add_comments is True
+    assert options.apply_types is False and options.add_comments is True
     assert options.map_paths == ("a.json",) and options.dll_search_paths == ("C:/dlls",)
     assert options.module_aliases == (("ws2_old", "ws2_32"),) and options.folded == "first"
     assert options.add_tags is False and options.search_binary_location and options.rename_mismatched
     assert logged("module alias 'broken' ignored", "warn") and logged("module alias '=x' ignored")
     assert plugin.read_options().apply_types is True  # the per-view value stays with that view
-    settings.set_string("ordinalResolver.foldedOrdinals", "nonsense")
+    settings.set_string("ordinal_resolver.foldedOrdinals", "nonsense")
     assert plugin.read_options().folded == "report"
 
 
@@ -93,7 +165,7 @@ def test_unreadable_setting_falls_back_to_default(registered, monkeypatch):
         raise RuntimeError("settings backend failure")
 
     monkeypatch.setattr(bn.Settings, "get_bool", broken)
-    assert plugin.read_options().use_bundled is True
+    assert plugin.read_options().apply_types is True
     assert logged("unreadable")
 
 
@@ -102,11 +174,6 @@ def test_failed_setting_registration_is_logged(monkeypatch):
     monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, props: False)
     plugin.register()
     assert sum("could not be registered" in text for _l, text, _g in bn.LOG) == len(plugin.SETTINGS)
-
-
-def test_bundled_summary_without_data(monkeypatch):
-    monkeypatch.setattr(plugin, "bundled_modules", lambda: [])
-    assert plugin._bundled_summary() == "none found"
 
 
 # ------------------------------------------------------------------ validity and the busy guard
@@ -155,9 +222,9 @@ def test_the_busy_flag_is_released_when_starting_fails(registered, monkeypatch):
 # ------------------------------------------------------------------ resolving and previewing
 
 
-def test_resolve_command_renames_and_reports(registered):
+def test_resolve_command_renames_and_reports(configured):
     bv = make_view()
-    task = registered[RESOLVE]["action"](bv)
+    task = configured[RESOLVE]["action"](bv)
     assert task.finished and task.outcome.applied.renamed == 6 and adapter.is_busy(bv) is None
     assert bv.get_symbol_at(IAT).raw_name == "socket"
     (view, title, markdown, plain), = bn.REPORTS
@@ -168,23 +235,23 @@ def test_resolve_command_renames_and_reports(registered):
     assert logged("renamed 6 symbol(s)")
 
 
-def test_report_can_be_disabled(registered):
-    bn.Settings().set_bool("ordinalResolver.showReport", False)
+def test_report_can_be_disabled(configured):
+    bn.Settings().set_bool("ordinal_resolver.showReport", False)
     task = plugin.resolve_command(make_view())
     assert task.outcome.applied.renamed == 6 and bn.REPORTS == [] and task.report is None
 
 
-def test_rerun_report_mentions_earlier_renames(registered):
+def test_rerun_report_mentions_earlier_renames(configured):
     bv = make_view(imports=(("WS2_32.dll", 23),))
     plugin.resolve_command(bv)
     plugin.resolve_command(bv)
     assert "2 symbol(s) had already been renamed by Ordinal Resolver" in bn.REPORTS[-1][2]
 
 
-def test_preview_command_changes_nothing(registered):
-    bn.Settings().set_bool("ordinalResolver.showReport", False)  # a preview always reports
+def test_preview_command_changes_nothing(configured):
+    bn.Settings().set_bool("ordinal_resolver.showReport", False)  # a preview always reports
     bv = make_view()
-    task = registered[PREVIEW]["action"](bv)
+    task = configured[PREVIEW]["action"](bv)
     assert task.outcome.applied is None and bv.get_symbol_at(IAT).raw_name == "Ordinal_WS2_32_23"
     (_view, title, markdown, _plain), = bn.REPORTS
     assert title == "Ordinal Resolver: preview" and "Nothing was changed" in markdown
@@ -193,7 +260,7 @@ def test_preview_command_changes_nothing(registered):
     assert task.follow_up is None and bn.MESSAGES == []  # no UI: no question
 
 
-def test_preview_offers_to_apply(registered, ui):
+def test_preview_offers_to_apply(configured, ui):
     bv = make_view()
     task = plugin.preview_command(bv)
     # The question counts imports like the report above it (3 imports, each an IAT slot and an extern symbol).
@@ -203,7 +270,7 @@ def test_preview_offers_to_apply(registered, ui):
     assert bv.get_symbol_at(IAT).raw_name == "socket" and adapter.is_busy(bv) is None
 
 
-def test_preview_apply_can_be_declined(registered, ui):
+def test_preview_apply_can_be_declined(configured, ui):
     bv = make_view()
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
     task = plugin.preview_command(bv)
@@ -245,7 +312,7 @@ def test_failures_inside_the_task_are_shown_in_the_ui(registered, ui, monkeypatc
     assert logged(text.split(":")[0].lower(), "error") and adapter.is_busy(bv) is None
 
 
-def test_revert_failures_are_shown_in_the_ui(registered, ui, monkeypatch):
+def test_revert_failures_are_shown_in_the_ui(configured, ui, monkeypatch):
     bv = make_view()
     plugin.resolve_command(bv)
     bn.MESSAGES.clear()
@@ -274,7 +341,7 @@ def test_a_failing_message_box_does_not_hide_the_error(registered, ui, monkeypat
     assert task.finished and logged("resolving ordinal imports failed", "error")
 
 
-def test_apply_problems_are_logged(registered, monkeypatch):
+def test_apply_problems_are_logged(configured, monkeypatch):
     bv = make_view()
 
     def refuse(sym):
@@ -286,11 +353,24 @@ def test_apply_problems_are_logged(registered, monkeypatch):
     assert "failed: read-only" in bn.REPORTS[0][2]
 
 
-def test_cancelled_runs_say_so(registered, monkeypatch):
-    monkeypatch.setattr(plugin.ResolveTask, "cancelled", property(lambda self: True))
+def test_cancelled_runs_say_so(configured, monkeypatch):
+    # Cancel is pressed once the rename step has begun (earlier steps poll it too, see below).
+    monkeypatch.setattr(plugin.ResolveTask, "cancelled", property(lambda self: "renaming" in self.progress))
     task = plugin.resolve_command(make_view())
     assert task.outcome.applied.cancelled and logged("(cancelled after 0 of 6)")
     assert "not renamed (cancelled)" in task.report
+
+
+def test_a_cancel_before_the_rename_step_shows_no_report(registered, monkeypatch, ui):
+    monkeypatch.setattr(plugin.ResolveTask, "cancelled", property(lambda self: True))
+    bv = make_view()
+    for command in (plugin.resolve_command, plugin.preview_command):
+        task = command(bv)
+        assert task.outcome.cancelled and task.outcome.applied is None and task.report is None
+        assert task.follow_up is None and adapter.is_busy(bv) is None
+    assert bn.REPORTS == [] and bn.MESSAGES == [] and bv.get_symbol_at(IAT).raw_name == "Ordinal_WS2_32_23"
+    assert logged("resolve cancelled before the rename step; nothing was changed")
+    assert logged("preview cancelled before the rename step; nothing was changed")
 
 
 def test_report_falls_back_to_the_global_function(registered, monkeypatch):
@@ -304,7 +384,7 @@ def test_report_falls_back_to_the_global_function(registered, monkeypatch):
     assert bn.REPORTS and bn.REPORTS[0][0] is None
 
 
-def test_task_reports_progress(registered):
+def test_task_reports_progress(configured):
     task = plugin.resolve_command(make_view())
     assert task.progress_history == [
         "Ordinal Resolver: resolving ordinal imports",
@@ -340,7 +420,9 @@ def test_resolve_with_dll(registered, tmp_path):
 
 def test_unreadable_chosen_files_are_reported(registered, tmp_path, ui):
     bn.queue_response("get_open_filename_input", str(tmp_path / "missing.dll"))
-    assert registered[USING_DLL]["action"](make_view()) is None
+    bv = make_view()
+    task = registered[USING_DLL]["action"](bv)
+    assert task.outcome is None and task.report is None and adapter.is_busy(bv) is None
     assert messages("Cannot use missing.dll") and logged("missing.dll", "error")
 
 
@@ -349,11 +431,13 @@ def test_chosen_dll_of_another_architecture_needs_confirmation(registered, tmp_p
     bv = make_view()  # x86
     bn.queue_response("get_open_filename_input", dll)
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
-    assert plugin.resolve_with_dll_command(bv) is None
+    declined = plugin.resolve_with_dll_command(bv)
+    assert declined.outcome is None and declined.allow_arch_mismatch is False and adapter.is_busy(bv) is None
     assert messages("ws2_32.dll is a x64 DLL, but this view is x86")
+    assert bv.get_symbol_at(IAT + 12).raw_name == "Ordinal_WS2_32_77"
     bn.queue_response("get_open_filename_input", dll)
     task = plugin.resolve_with_dll_command(bv)  # the default answer is Yes
-    assert bv.get_symbol_at(IAT + 12).raw_name == "From64"
+    assert task.allow_arch_mismatch is True and bv.get_symbol_at(IAT + 12).raw_name == "From64"
     assert any("used anyway as you confirmed" in e for e in task.outcome.sources.errors)
 
 
@@ -384,7 +468,9 @@ def test_module_choice_can_be_cancelled_or_skipped(registered, tmp_path, ui):
     bv = make_view()
     bn.queue_response("get_open_filename_input", dll)
     bn.queue_response("get_choice_input", None)
-    assert plugin.resolve_with_dll_command(bv) is None
+    cancelled = plugin.resolve_with_dll_command(bv)
+    assert cancelled.outcome is None and cancelled.dll_module == "" and adapter.is_busy(bv) is None
+    assert bv.get_symbol_at(IAT + 12).raw_name == "Ordinal_WS2_32_77"
     bn.queue_response("get_open_filename_input", dll)
     bn.queue_response("get_choice_input", 2)  # "None: use it as it is"
     task = plugin.resolve_with_dll_command(bv)
@@ -397,6 +483,47 @@ def test_unmatched_dll_headless_is_logged(registered, tmp_path):
     bn.queue_response("get_open_filename_input", dll)
     plugin.resolve_with_dll_command(make_view())
     assert logged("provides net_copy, which this view does not import by ordinal", "warn")
+
+
+def test_commands_leave_the_file_work_to_their_task(registered, tmp_path, monkeypatch):
+    # PluginCommand actions run on the UI thread: they only ask for the file; the task reads it.
+    calls = []
+    for name in ("probe_source", "placeholder_modules", "dll_pdb_status", "export_map"):
+        def spy(*args, _name=name, _original=getattr(adapter, name), **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, name, spy)
+    monkeypatch.setattr(bn.BackgroundTaskThread, "start", lambda self: None)  # started, not yet run
+    bv = make_view()
+    dll = write(tmp_path, "ws2_32.dll", [named(77, "WSAFromTheDll")], "WS2_32.dll")
+    bn.queue_response("get_open_filename_input", dll)
+    task = plugin.resolve_with_dll_command(bv)
+    assert calls == [] and task.outcome is None and adapter.is_busy(bv) == "resolving"
+    task.run()
+    assert calls == ["probe_source", "placeholder_modules"] and adapter.is_busy(bv) is None
+    assert bv.get_symbol_at(IAT + 12).raw_name == "WSAFromTheDll"
+    calls.clear()
+    bn.queue_response("get_open_filename_input", dll)
+    export = plugin.export_map_command(bv)
+    assert calls == [] and export.summary is None
+    out = tmp_path / "out.json.gz"
+    bn.queue_response("get_save_filename_input", str(out))
+    export.run()
+    assert calls == ["dll_pdb_status", "export_map"] and export.summary.entries == 1 and out.is_file()
+
+
+def test_export_failures_inside_the_task_are_shown_in_the_ui(registered, tmp_path, ui, monkeypatch):
+    def explode(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(adapter, "dll_pdb_status", explode)
+    bn.queue_response("get_open_filename_input", str(tmp_path / "any.dll"))
+    task = plugin.export_map_command(make_view())
+    assert task.finished and task.summary is None
+    ((_title, message, _buttons, icon),) = bn.MESSAGES
+    assert message.startswith("Exporting an ordinal map failed: RuntimeError: boom")
+    assert icon == bn.MessageBoxIcon.ErrorIcon and logged("exporting an ordinal map failed", "error")
 
 
 def test_resolve_with_an_import_library(registered, tmp_path):
@@ -412,10 +539,10 @@ def test_resolve_with_an_import_library(registered, tmp_path):
 # ------------------------------------------------------------------ reverting
 
 
-def test_revert_command(registered):
+def test_revert_command(configured):
     bv = make_view()
     plugin.resolve_command(bv)
-    task = registered[REVERT]["action"](bv)
+    task = configured[REVERT]["action"](bv)
     assert task.result.restored == 6 and bv.get_symbol_at(IAT).raw_name == "Ordinal_WS2_32_23"
     assert logged("restored 6 placeholder name(s)") and adapter.is_busy(bv) is None
     (view, title, markdown, plain) = bn.REPORTS[-1]
@@ -423,7 +550,7 @@ def test_revert_command(registered):
     assert task.report == markdown and "Restored 6" in plain
 
 
-def test_revert_asks_first_in_the_ui(registered, ui):
+def test_revert_asks_first_in_the_ui(configured, ui):
     bv = make_view()
     plugin.resolve_command(bv)
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
@@ -448,7 +575,7 @@ def test_revert_removes_leftover_tags_only(registered, ui):
     assert task.result.tags_removed == 1 and not bv.get_tags_at(IAT)
 
 
-def test_revert_command_logs_problems(registered, monkeypatch):
+def test_revert_command_logs_problems(configured, monkeypatch):
     bv = make_view()
     plugin.resolve_command(bv)
 
@@ -460,7 +587,7 @@ def test_revert_command_logs_problems(registered, monkeypatch):
     assert logged("locked", "warn")
 
 
-def test_revert_command_mentions_vanished_and_changed_symbols(registered):
+def test_revert_command_mentions_vanished_and_changed_symbols(configured):
     bv = make_view(imports=(("WS2_32.dll", 23),))
     plugin.resolve_command(bv)
     bv.undefine_user_symbol(bv.get_symbol_at(EXTERN))
@@ -472,7 +599,7 @@ def test_revert_command_mentions_vanished_and_changed_symbols(registered):
     assert "## Left alone (changed after the rename)" in task.report and "## No longer present" in task.report
 
 
-def test_revert_failures_are_logged(registered, monkeypatch):
+def test_revert_failures_are_logged(configured, monkeypatch):
     bv = make_view()
     plugin.resolve_command(bv)
 
@@ -493,12 +620,13 @@ def test_export_map_command(registered, tmp_path):
     assert command(bv) is None  # no DLL chosen
     dll = write(tmp_path, "Custom.dll", [named(3, "Three")], "Custom.dll")
     bn.queue_response("get_open_filename_input", dll)
-    assert command(bv) is None  # no output chosen
+    unsaved = command(bv)
+    assert unsaved.finished and unsaved.summary is None  # no output chosen
     assert bn.PROMPTS[-1] == ("get_save_filename_input", ("Save ordinal map", plugin.MAP_FILTER, "Custom.json.gz"))
     out = tmp_path / "out.json.gz"
     bn.queue_response("get_open_filename_input", dll)
     bn.queue_response("get_save_filename_input", str(out))
-    summary = command(bv)
+    summary = command(bv).summary
     assert (summary.entries, summary.modules, summary.arches) == (1, ("custom",), ("x86",))
     assert load_map_file(out).tables[0].as_dict() == {3: "Three"}
     assert logged(f"Wrote 1 name(s) for custom (x86) to {out}. The map applies only to views of that architecture.")
@@ -515,8 +643,8 @@ def test_export_offers_to_add_the_map(registered, tmp_path, ui):
         bn.queue_response("show_message_box", answer)
         plugin.export_map_command(make_view())
     assert messages("Add it to 'Extra ordinal maps' so that Resolve uses it?")
-    assert bn.Settings().get_string_list("ordinalResolver.mapPaths") == [out]  # added once
-    assert logged(f"added {out} to ordinalResolver.mapPaths")
+    assert bn.Settings().get_string_list("ordinal_resolver.mapPaths") == [out]  # added once
+    assert logged(f"added {out} to ordinal_resolver.mapPaths")
 
 
 def test_export_warns_about_empty_maps(registered, tmp_path, ui):
@@ -524,7 +652,7 @@ def test_export_warns_about_empty_maps(registered, tmp_path, ui):
     bn.queue_response("get_open_filename_input", dll)
     bn.queue_response("get_save_filename_input", str(tmp_path / "out.json"))
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
-    summary = plugin.export_map_command(make_view())
+    summary = plugin.export_map_command(make_view()).summary
     assert summary.entries == 0 and summary.unnamed == 2
     (box,) = messages("Warning: the map is empty")
     assert box[3] == bn.MessageBoxIcon.WarningIcon and "2 ordinal-only export(s) have no name (export again" in box[1]
@@ -545,7 +673,7 @@ def test_export_uses_a_matching_pdb_next_to_the_dll(registered, tmp_path):
     (tmp_path / "vendor.pdb").write_bytes(pdb)
     bn.queue_response("get_open_filename_input", dll)
     bn.queue_response("get_save_filename_input", str(tmp_path / "vendor.json.gz"))
-    summary = plugin.export_map_command(make_view())
+    summary = plugin.export_map_command(make_view()).summary
     assert summary.pdb.endswith("vendor.pdb") and summary.entries == 2 and summary.candidates == 1
     table = load_map_file(tmp_path / "vendor.json.gz").tables[0]
     assert table.as_dict() == {1: "Named", 2: "Two"} and table.candidates == ((3, ("ThreeA", "ThreeB")),)
@@ -563,7 +691,7 @@ def test_export_asks_for_the_pdb(registered, tmp_path, ui):
     bn.queue_response("get_open_filename_input", str(elsewhere / "vendor.pdb"))
     bn.queue_response("get_save_filename_input", str(tmp_path / "vendor.json.gz"))
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)  # add to the maps?
-    summary = plugin.export_map_command(make_view())
+    summary = plugin.export_map_command(make_view()).summary
     assert messages("vendor.dll has 2 ordinal-only export(s) that its export table cannot name")
     assert summary.pdb == str(elsewhere / "vendor.pdb") and summary.entries == 2
     assert [p for p in bn.PROMPTS if p[0] == "get_open_filename_input"][1][1] == (
@@ -577,7 +705,7 @@ def test_export_without_the_pdb(registered, tmp_path, ui):
     bn.queue_response("get_open_filename_input", None)  # cancelled the PDB dialog
     bn.queue_response("get_save_filename_input", str(tmp_path / "vendor.json.gz"))
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
-    summary = plugin.export_map_command(make_view())
+    summary = plugin.export_map_command(make_view()).summary
     assert summary.pdb == "" and summary.entries == 1 and summary.unnamed == 2
 
 
@@ -589,7 +717,7 @@ def test_export_with_a_wrong_pdb_reports_the_mismatch(registered, tmp_path, ui):
     bn.queue_response("show_message_box", bn.MessageBoxButtonResult.YesButton)
     bn.queue_response("get_open_filename_input", str(wrong))
     bn.queue_response("get_save_filename_input", str(tmp_path / "vendor.json.gz"))
-    assert plugin.export_map_command(make_view()) is None
+    assert plugin.export_map_command(make_view()).summary is None
     assert messages("wrong.pdb does not belong to vendor.dll") and not (tmp_path / "vendor.json.gz").exists()
 
 
@@ -599,7 +727,7 @@ def test_export_an_import_library(registered, tmp_path):
                             member(b"b/", short_import(0x8664, "B", "B.dll", 2, 0))))
     bn.queue_response("get_open_filename_input", str(lib))
     bn.queue_response("get_save_filename_input", str(tmp_path / "multi.json"))
-    summary = plugin.export_map_command(make_view())
+    summary = plugin.export_map_command(make_view()).summary
     assert summary.modules == ("a", "b") and summary.arches == ("x86", "x64") and summary.entries == 2
     assert logged("Wrote 2 name(s) for a/b (x86/x64)")
 
@@ -609,7 +737,7 @@ def test_export_map_command_reports_errors(registered, tmp_path):
     bad.write_bytes(b"not a PE")
     bn.queue_response("get_open_filename_input", str(bad))
     bn.queue_response("get_save_filename_input", str(tmp_path / "out.json"))
-    assert plugin.export_map_command(make_view()) is None
+    assert plugin.export_map_command(make_view()).summary is None
     assert bn.MESSAGES and "Could not export" in bn.MESSAGES[0][1] and bn.MESSAGES[0][3] == bn.MessageBoxIcon.ErrorIcon
     assert not os.path.exists(tmp_path / "out.json")
 
@@ -617,12 +745,12 @@ def test_export_map_command_reports_errors(registered, tmp_path):
 # ------------------------------------------------------------------ automatic resolving
 
 
-def test_automatic_resolving(registered):
+def test_automatic_resolving(configured):
     (callback,) = bn.BinaryViewType.initial_analysis_callbacks
     bv = make_view()
     callback(bv)
     assert bv.get_symbol_at(IAT).raw_name == "Ordinal_WS2_32_23"  # off by default
-    bn.Settings().set_bool("ordinalResolver.autoResolve", True)
+    bn.Settings().set_bool("ordinal_resolver.autoResolve", True)
     callback(bn.BinaryView(b"", view_type="ELF"))
     callback(bv)
     assert bv.get_symbol_at(IAT).raw_name == "socket" and bn.REPORTS
@@ -630,7 +758,7 @@ def test_automatic_resolving(registered):
 
 def test_automatic_resolving_skips_reports_when_nothing_was_found(registered):
     (callback,) = bn.BinaryViewType.initial_analysis_callbacks
-    bn.Settings().set_bool("ordinalResolver.autoResolve", True)
+    bn.Settings().set_bool("ordinal_resolver.autoResolve", True)
     callback(make_view(imports=()))
     assert bn.REPORTS == []
 
@@ -639,7 +767,7 @@ def test_reopening_a_database_does_not_bring_the_report_back(registered):
     # autoResolve on a view whose ordinal imports all stay unresolved: the first run tags them and reports;
     # running again on the next open changes nothing, so it neither writes to the database nor reports.
     (callback,) = bn.BinaryViewType.initial_analysis_callbacks
-    bn.Settings().set_bool("ordinalResolver.autoResolve", True)
+    bn.Settings().set_bool("ordinal_resolver.autoResolve", True)
     bv = make_view(imports=(("WS2_32.dll", 77),))
     callback(bv)
     assert len(bn.REPORTS) == 1 and bv.undo_groups == 1
@@ -651,24 +779,24 @@ def test_reopening_a_database_does_not_bring_the_report_back(registered):
     assert len(bn.REPORTS) == 2
 
 
-def test_automatic_resolving_reports_failures_to_apply(registered, monkeypatch):
+def test_automatic_resolving_reports_failures_to_apply(configured, monkeypatch):
     (callback,) = bn.BinaryViewType.initial_analysis_callbacks
-    bn.Settings().set_bool("ordinalResolver.autoResolve", True)
+    bn.Settings().set_bool("ordinal_resolver.autoResolve", True)
     bv = make_view(imports=(("WS2_32.dll", 23),))
 
     def refuse(sym):
         raise RuntimeError("read-only")
 
     monkeypatch.setattr(bv, "define_user_symbol", refuse)
-    bn.Settings().set_bool("ordinalResolver.addTags", False)
+    bn.Settings().set_bool("ordinal_resolver.addTags", False)
     callback(bv)
     assert len(bn.REPORTS) == 1 and "failed: read-only" in bn.REPORTS[0][2]
 
 
-def test_automatic_resolving_respects_show_report(registered):
+def test_automatic_resolving_respects_show_report(configured):
     (callback,) = bn.BinaryViewType.initial_analysis_callbacks
-    bn.Settings().set_bool("ordinalResolver.autoResolve", True)
-    bn.Settings().set_bool("ordinalResolver.showReport", False)
+    bn.Settings().set_bool("ordinal_resolver.autoResolve", True)
+    bn.Settings().set_bool("ordinal_resolver.showReport", False)
     bv = make_view()
     callback(bv)
     assert bv.get_symbol_at(IAT).raw_name == "socket" and bn.REPORTS == []
@@ -676,7 +804,7 @@ def test_automatic_resolving_respects_show_report(registered):
 
 def test_automatic_resolving_never_raises(registered, monkeypatch):
     (callback,) = bn.BinaryViewType.initial_analysis_callbacks
-    bn.Settings().set_bool("ordinalResolver.autoResolve", True)
+    bn.Settings().set_bool("ordinal_resolver.autoResolve", True)
 
     def explode(bv):
         raise RuntimeError("options exploded")

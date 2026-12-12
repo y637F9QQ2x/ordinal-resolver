@@ -1,41 +1,29 @@
+"""Ordinal maps: the lookup model, the document format and PE-derived tables (core.ordinal_map).
+
+Map files on disk are tested in test_map_files.py.
+"""
+
 import gzip
 import json
-import os
-import sys
 import zlib
-from pathlib import Path
 
 import pytest
 
 from ordinal_resolver.core import ordinal_map as om
 from ordinal_resolver.core.errors import ParseError
 from ordinal_resolver.core.ordinal_map import (
-    BUNDLED_SUFFIX,
     FORMAT,
     MapDocument,
     MapTable,
     OrdinalMap,
     build_from_pe,
-    bundled_modules,
     compress,
     decode_document,
     encode_document,
     gunzip_limited,
-    load_bundled_document,
-    load_bundled_maps,
-    load_map_file,
-    read_limited,
-    save_map_file,
     table_from_pe,
 )
 from pe_synth import IMAGE_FILE_MACHINE_AMD64, Export, build_pe, named
-
-#: Modules examined beyond their import library (DLL export tables and public symbols).
-BUNDLED = ["comctl32", "mfc140u", "mfc42", "mfc42u", "msvbvm60", "oleaut32", "shlwapi", "ws2_32", "wsock32"]
-#: A sample of the modules discovered from the Windows SDK and MFC import libraries.
-DISCOVERED = ["wldap32", "msi", "odbc32", "shell32", "mapi32", "winspool", "wininet", "olecli32", "cabinet",
-              "user32", "d2d1", "xinput1_4", "mfc140", "mfc140d", "mfc140ud", "mfcm140", "mfcm140u", "mfc100",
-              "mfc100u", "mfcm100"]
 
 
 # ------------------------------------------------------------------ OrdinalMap
@@ -271,6 +259,57 @@ def test_decode_limits(monkeypatch):
         decode_document(compress(json.dumps(two).encode()))
 
 
+def test_container_bound_covers_every_valid_document():
+    assert om.MAX_JSON_CONTAINERS == om.MAX_TOTAL_ENTRIES + 4 * om.MAX_TABLES + 4096
+    assert om.MAX_JSON_CONTAINERS >= 2 + 3 * om.MAX_TABLES + om.MAX_TOTAL_ENTRIES
+    assert om.MAX_JSON_BYTES == om.MAX_FILE_BYTES == 16 * 1024 * 1024
+
+
+def test_dense_containers_are_rejected_before_json_loads(monkeypatch):
+    # A few KiB of gzip inflate to millions of empty arrays; they are counted before json.loads runs.
+    bomb = compress(b"[" + b"[]," * (om.MAX_JSON_CONTAINERS + 1) + b"[]]")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("json.loads must not run")
+
+    monkeypatch.setattr(om.json, "loads", forbidden)
+    with pytest.raises(ParseError, match="objects and arrays"):
+        decode_document(bomb)
+
+
+def test_brackets_inside_strings_are_not_containers(monkeypatch):
+    monkeypatch.setattr(om, "MAX_JSON_CONTAINERS", 10)
+    quoted = "[{" * 1000 + '\\"[' * 100
+    doc = decode_document(_doc_bytes(source=quoted))
+    assert doc.source == quoted and len(doc.tables) == 1
+    with pytest.raises(ParseError, match="more than 10 objects and arrays"):
+        decode_document(b"[" + b"[]," * 10 + b"[]]")
+
+
+def test_long_candidate_lists_stop_early(monkeypatch):
+    calls = []
+    original = om.is_valid_symbol_name
+
+    def counting(name):
+        calls.append(name)
+        return original(name)
+
+    monkeypatch.setattr(om, "is_valid_symbol_name", counting)
+    assert om._valid_candidates([f"n{i}" for i in range(200_000)]) is None
+    assert len(calls) <= om.MAX_CANDIDATES + 1
+
+
+def test_decode_rejects_a_huge_candidate_list():
+    table = {"module": "m", "ordinals": {}, "candidates": {"7": [f"n{i}" for i in range(200_000)]}}
+    with pytest.raises(ParseError, match="candidates of ordinal 7 must be 2 to 64 distinct valid names"):
+        decode_document(_doc_bytes(table=table))
+
+
+def test_gzip_inflating_past_the_json_limit_is_rejected():
+    with pytest.raises(ParseError, match="exceeds"):
+        decode_document(compress(b" " * (om.MAX_JSON_BYTES + 1)))
+
+
 def test_decode_rejects_too_many_ordinals_in_a_table(monkeypatch):
     monkeypatch.setattr(om, "MAX_ORDINAL", 1)
     blob = _doc_bytes(table={"module": "m", "ordinals": {"0": "a", "1": "b", "2": "c"}})
@@ -314,45 +353,6 @@ def test_compress_is_deterministic_and_gzip_compatible():
     assert compress(data)[4:8] == b"\0\0\0\0"  # mtime field is zero
 
 
-# ------------------------------------------------------------------ files
-
-
-@pytest.mark.parametrize("name,compressed", [("map.json", False), ("map.json.gz", True), ("MAP.JSON.GZ", True)])
-def test_save_and_load_map_file(tmp_path, name, compressed):
-    path = tmp_path / name
-    written = save_map_file(path, _document())
-    blob = path.read_bytes()
-    assert written == len(blob) and (blob[:2] == b"\x1f\x8b") == compressed
-    assert load_map_file(path) == _document() and load_map_file(str(path)) == _document()
-    assert [p.name for p in tmp_path.iterdir()] == [name]  # no temporary files left behind
-
-
-def test_save_map_file_explicit_compression(tmp_path):
-    path = tmp_path / "map.json"
-    save_map_file(path, _document(), compressed=True)
-    assert path.read_bytes()[:2] == b"\x1f\x8b" and load_map_file(path) == _document()
-
-
-def test_failed_save_leaves_no_temporary_file(tmp_path, monkeypatch):
-    def broken_replace(src, dst):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(om.os, "replace", broken_replace)
-    with pytest.raises(OSError, match="disk full"):
-        save_map_file(tmp_path / "map.json", _document())
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_read_limited(tmp_path):
-    path = tmp_path / "blob"
-    path.write_bytes(b"x" * 100)
-    assert read_limited(path, 100) == b"x" * 100
-    with pytest.raises(ParseError, match="larger than 99 bytes"):
-        read_limited(path, 99)
-    with pytest.raises(OSError):
-        read_limited(tmp_path / "missing", 10)
-
-
 # ------------------------------------------------------------------ PE-derived maps
 
 
@@ -389,196 +389,3 @@ def test_table_from_pe_architecture():
     assert table_from_pe("m.dll", odd.data).arch == "any"
     assert table_from_pe("m.dll", x64.data, source="unit").source == "unit"
     assert table_from_pe("m.dll", build_pe([named(1, "a")], machine=IMAGE_FILE_MACHINE_AMD64).data).arch == "x64"
-
-
-# ------------------------------------------------------------------ bundled maps
-
-
-def test_bundled_modules():
-    modules = bundled_modules()
-    assert set(BUNDLED) <= set(modules) and set(DISCOVERED) <= set(modules)
-    assert len(modules) == 98 and modules == sorted(modules)
-
-
-def test_bundled_known_answers_ws2_32():
-    # Winsock ordinals as listed by ws2_32.lib (import by ordinal) and the Winsock 1.1 specification.
-    for arch in ("x86", "x64", "", "arm64"):
-        m = load_bundled_maps(arch, ["ws2_32"])
-        assert m.lookup("ws2_32", 19) == "send"
-        assert m.lookup("ws2_32", 23) == "socket"
-        assert [m.lookup("ws2_32", o) for o in (1, 2, 3, 4, 9, 16, 52, 57, 111, 115, 116, 151)] == [
-            "accept", "bind", "closesocket", "connect", "htons", "recv", "gethostbyname", "gethostname",
-            "WSAGetLastError", "WSAStartup", "WSACleanup", "__WSAFDIsSet"]
-        assert m.lookup("ws2_32", 24) is None  # linker-assigned, build specific: not bundled
-
-
-def test_bundled_known_answers_other_c_libraries():
-    m = load_bundled_maps("x86")
-    assert m.lookup("wsock32", 23) == "socket" and m.lookup("wsock32", 1107) == "WSARecvEx"
-    assert [m.lookup("oleaut32", o) for o in (2, 4, 6, 7, 8, 9, 411)] == [
-        "SysAllocString", "SysAllocStringLen", "SysFreeString", "SysStringLen", "VariantInit", "VariantClear",
-        "SafeArrayCreateVector"]
-    assert [m.lookup("comctl32", o) for o in (17, 236, 328, 410, 411, 412, 413)] == [
-        "InitCommonControls", "Str_SetPtrW", "DPA_Create", "SetWindowSubclass", "GetWindowSubclass",
-        "RemoveWindowSubclass", "DefSubclassProc"]
-    assert m.lookup("shlwapi", 437) == "IsOS"
-    assert m.lookup("msvbvm60", 100) == "ThunRTMain" and m.lookup("msvbvm60", 595) == "rtcMsgBox"
-
-
-def test_bundled_mfc_tables_are_architecture_specific():
-    x86 = load_bundled_maps("x86", ["mfc42", "mfc42u", "mfc140u"])
-    x64 = load_bundled_maps("x64", ["mfc42", "mfc42u", "mfc140u"])
-    assert x86.lookup("mfc42", 1575) == "?AfxWinInit@@YGHPAUHINSTANCE__@@0PADH@Z"
-    assert x86.lookup("mfc42", 4710) == "?OnInitDialog@CDialog@@UAEHXZ"
-    assert x86.lookup("mfc140u", 256) == "??$CopyElements@VCOleVariant@@@@YGXPAVCOleVariant@@PBV0@H@Z"
-    assert x64.lookup("mfc140u", 256) == "??$CopyElements@VCOleVariant@@@@YAXPEAVCOleVariant@@PEBV0@_J@Z"
-    assert len(x86.ordinals("mfc140u")) == 14482 and len(x64.ordinals("mfc140u")) == 14103
-    assert load_bundled_maps("", ["mfc42", "mfc42u", "mfc140u"]) == {}
-    arm64 = load_bundled_maps("arm64", ["mfc140u", "mfc42"])
-    assert len(arm64.ordinals("mfc140u")) == 14103 and arm64.ordinals("mfc42") == {}
-    assert arm64.lookup("mfc140u", 256) == x64.lookup("mfc140u", 256)  # arm64 mangles like x64
-
-
-def test_bundled_mfc_variants():
-    x86 = load_bundled_maps("x86", ["mfc140", "mfc140ud", "mfcm140u", "mfc100"])
-    assert len(x86.ordinals("mfc140")) == 14396 and len(x86.ordinals("mfc140ud")) == 17074
-    assert len(x86.ordinals("mfcm140u")) == 23 and x86.ordinals("mfc100") == {}  # mfc100: x64 DLL only
-    x64 = load_bundled_maps("x64", ["mfc100", "mfc100u"])
-    assert len(x64.ordinals("mfc100")) == 12732 and len(x64.ordinals("mfc100u")) == 12821
-    assert x64.candidate_count() == 455 + 447
-
-
-def test_bundled_folded_code_candidates():
-    x86 = load_bundled_maps("x86", ["mfc42"])
-    assert x86.candidate_count() == 346
-    (key, names, origin), = x86.candidate_items()[:1]
-    assert x86.lookup(*key) is None and 2 <= len(names) <= om.MAX_CANDIDATES and origin == "bundled"
-
-
-def test_bundled_sdk_modules_cover_their_import_libraries():
-    m = load_bundled_maps("x64", ["wldap32", "odbc32", "winspool", "msi", "shell32"])
-    assert len(m.ordinals("wldap32")) == 245 and len(m.ordinals("odbc32")) == 155
-    assert m.lookup("odbc32", 1) == "SQLAllocConnect" and m.lookup("msi", 7) == "MsiCloseAllHandles"
-    assert len(m.ordinals("winspool")) == 42 and len(m.ordinals("shell32")) == 154
-    assert load_bundled_maps("x86", ["mapi32"]).module_size("mapi32") == 132
-    assert load_bundled_maps("x64", ["mapi32"]).module_size("mapi32") == 113
-
-
-def test_bundled_documents_are_canonical_and_consistent():
-    for module in BUNDLED:
-        path = om.DATA_DIR / f"{module}{BUNDLED_SUFFIX}"
-        raw = path.read_bytes()
-        doc = load_bundled_document(module)
-        assert doc.modules() == [module]
-        assert encode_document(doc) == gunzip_limited(raw)  # stored in canonical form
-        assert all(t.arch in ("any", "x86", "x64", "arm64") and (len(t) or t.candidates) for t in doc.tables)
-        if module.startswith("mfc"):
-            assert "any" not in [t.arch for t in doc.tables]
-    for module in bundled_modules():
-        doc = load_bundled_document(module)
-        assert doc.modules() == [module] and doc.tables, module
-
-
-def test_load_bundled_document_unknown_module():
-    for module in ("kernel32", "", "..", None):
-        with pytest.raises(KeyError):
-            load_bundled_document(module)
-    # Paths are reduced to their base name, so they can never leave the data directory.
-    assert load_bundled_document("../../ws2_32.dll").modules() == ["ws2_32"]
-
-
-def test_bundled_maps_from_another_directory(tmp_path):
-    save_map_file(tmp_path / f"custom{BUNDLED_SUFFIX}",
-                  MapDocument.create([MapTable.create("custom", "any", {7: "seven"})]))
-    (tmp_path / f"Not Normalised{BUNDLED_SUFFIX}").write_bytes(b"ignored")
-    (tmp_path / "readme.txt").write_text("ignored")
-    (tmp_path / BUNDLED_SUFFIX).write_bytes(b"ignored")
-    assert bundled_modules(tmp_path) == ["custom"]
-    assert dict(load_bundled_maps("x86", data_dir=tmp_path)) == {("custom", 7): "seven"}
-    assert bundled_modules(tmp_path / "missing") == []
-
-
-# Opt-in: these read the host's own Windows files (System32/SysWOW64, the installed SDK), whose builds
-# differ between machines and CI runners. Set ORDINAL_RESOLVER_REAL_BINARIES=1 to run them.
-REAL_BINARIES = pytest.mark.skipif(not os.environ.get("ORDINAL_RESOLVER_REAL_BINARIES"),
-                                   reason="opt-in: parses uncontrolled system binaries")
-
-
-def _windows_file(*parts):
-    path = Path(os.environ.get("SystemRoot", r"C:\Windows")).joinpath(*parts)
-    if sys.platform != "win32" or not path.is_file():
-        pytest.skip(f"{path} not available")
-    return path
-
-
-@REAL_BINARIES
-@pytest.mark.parametrize("folder,arch", [("System32", "x64"), ("SysWOW64", "x86")])
-@pytest.mark.parametrize("module", ["ws2_32", "wsock32", "oleaut32", "msvbvm60"])
-def test_bundled_named_ordinals_agree_with_the_installed_dll(folder, arch, module):
-    names = build_from_pe(module, _windows_file(folder, f"{module}.dll").read_bytes())
-    bundled = load_bundled_maps(arch, [module])
-    shared = [key for key in bundled if key in names]
-    assert shared, "no overlap with the installed DLL"
-    assert all(bundled[key] == names[key] for key in shared)
-
-
-@REAL_BINARIES
-def test_bundled_maps_match_the_sdk_import_libraries():
-    kits = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "Lib"
-    versions = sorted(kits.glob("10.*/um/x64/ws2_32.lib")) if kits.is_dir() else []
-    if sys.platform != "win32" or not versions:
-        pytest.skip("Windows SDK import libraries not available")
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-    try:
-        from pdbinfo import ordinal_imports
-    finally:
-        sys.path.pop(0)
-    um = versions[-1].parent.parent
-    for arch, machine in (("x86", 0x14C), ("x64", 0x8664)):
-        bundled = load_bundled_maps(arch)
-        for module in ("ws2_32", "wsock32", "oleaut32", "comctl32", "shlwapi"):
-            table = ordinal_imports((um / arch / f"{module}.lib").read_bytes()).get(machine, {})
-            assert table
-            for ordinal, names in table.items():
-                assert bundled.lookup(module, ordinal) == names[0], (module, arch, ordinal)
-
-
-def test_failed_save_survives_a_failing_cleanup(tmp_path, monkeypatch):
-    def broken_replace(src, dst):
-        raise OSError("disk full")
-
-    def broken_unlink(path):
-        raise PermissionError("locked")
-
-    monkeypatch.setattr(om.os, "replace", broken_replace)
-    monkeypatch.setattr(om.os, "unlink", broken_unlink)
-    with pytest.raises(OSError, match="disk full"):
-        save_map_file(tmp_path / "map.json", _document())
-
-
-def test_bundled_table_sizes_match_the_readme():
-    expected = {
-        "ws2_32": {"any": 48}, "wsock32": {"any": 74}, "oleaut32": {"any": 398}, "comctl32": {"any": 97},
-        "shlwapi": {"any": 461, "x86": 2, "x64": 3}, "msvbvm60": {"any": 635},
-        "mfc42": {"x86": 6054, "x64": 6181}, "mfc42u": {"x86": 6079, "x64": 6231},
-        "mfc140u": {"x86": 14482, "x64": 14103, "arm64": 14103},
-    }
-    actual = {m: {t.arch: len(t) for t in load_bundled_document(m).tables} for m in BUNDLED}
-    assert actual == expected
-    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
-    for module in bundled_modules():
-        tables = {t.arch: len(t) for t in load_bundled_document(module).tables}
-        counts = " / ".join(f"{n:,}" for n in tables.values())
-        assert f"| {module} | {' / '.join(tables)} | {counts} |" in readme, module
-    modules = bundled_modules()
-    discovered = [m for m in modules if m not in BUNDLED and not m.startswith("mfc")]
-    assert f"ships maps\nfor {len(modules)} DLLs" in readme
-    assert f"The {len(discovered)} DLLs discovered from the Windows SDK" in readme
-
-
-def test_provenance_records_the_ordering_rule_check():
-    text = (om.DATA_DIR / "PROVENANCE.md").read_text(encoding="utf-8")
-    assert "ordering-rule check against the import library: 1957 chosen, 0 wrong" in text
-    assert "ordering-rule check against the import library: 1921 chosen, 0 wrong" in text
-    for module in BUNDLED:
-        assert f"[{module}]" in text

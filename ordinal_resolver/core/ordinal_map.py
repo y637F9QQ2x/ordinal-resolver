@@ -13,7 +13,9 @@
 * :func:`table_from_export_directory` / :func:`table_from_pe` -- maps derived
   from a DLL's own export table (named exports, plus ordinal-only exports
   forwarded by name, which are named after their target).
-* :func:`load_bundled_maps` -- the maps shipped in ``core/data``.
+
+Reading and writing map files lives in :mod:`ordinal_resolver.map_files`:
+this module does no file I/O.
 
 Document layout (version 1)::
 
@@ -34,12 +36,10 @@ from __future__ import annotations
 
 import gzip
 import json
-import os
 import re
-import tempfile
 import zlib
 from dataclasses import dataclass
-from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .byte_reader import BytesLike
@@ -53,14 +53,13 @@ from .names import (
 from .pe_exports import ExportDirectory, Forwarder, machine_arch, parse_export_directory, parse_forwarder
 
 __all__ = [
-    "BUNDLED_SUFFIX",
     "Conflict",
-    "DATA_DIR",
     "FORMAT",
     "FORMAT_VERSION",
     "MAX_CANDIDATES",
     "MAX_FILE_BYTES",
     "MAX_JSON_BYTES",
+    "MAX_JSON_CONTAINERS",
     "MAX_JSON_DEPTH",
     "MAX_ORDINAL",
     "MAX_TABLES",
@@ -69,17 +68,11 @@ __all__ = [
     "MapTable",
     "OrdinalMap",
     "build_from_pe",
-    "bundled_modules",
     "decode_document",
     "encode_document",
     "forwarder_names",
     "gunzip_limited",
-    "load_bundled_document",
-    "load_bundled_maps",
-    "load_map_file",
     "ordinal_forwarders",
-    "read_limited",
-    "save_map_file",
     "table_from_export_directory",
     "table_from_pe",
 ]
@@ -89,21 +82,22 @@ FORMAT_VERSION = 1
 MAX_ORDINAL = 0xFFFF
 #: Largest map file read from disk (compressed or not).
 MAX_FILE_BYTES = 16 * 1024 * 1024
-#: Largest JSON text accepted after decompression.
-MAX_JSON_BYTES = 64 * 1024 * 1024
+#: Largest JSON text accepted after decompression (the same as a map file on disk).
+MAX_JSON_BYTES = MAX_FILE_BYTES
 MAX_TABLES = 1024
 MAX_TOTAL_ENTRIES = 2_000_000
 #: The format nests five levels deep; anything deeper is rejected before json.loads runs.
 MAX_JSON_DEPTH = 8
+#: Objects and arrays a document may hold, counted before json.loads runs.  A valid document has at
+#: most 2 + 3 * MAX_TABLES + MAX_TOTAL_ENTRIES of them (root, table list, three per table, one list per
+#: candidate entry).
+MAX_JSON_CONTAINERS = MAX_TOTAL_ENTRIES + 4 * MAX_TABLES + 4096
 MAX_TEXT_FIELD = 4096
 #: Most names listed for one folded ordinal.
 MAX_CANDIDATES = 64
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
-BUNDLED_SUFFIX = ".json.gz"
-
 Key = Tuple[str, int]
-_ARCH_ORDER = {arch: index for index, arch in enumerate(ARCH_KEYS)}
+_ARCH_ORDER = MappingProxyType({arch: index for index, arch in enumerate(ARCH_KEYS)})
 _JSON_SPECIAL = re.compile(r'[\[\]{}"\\]')
 
 
@@ -121,6 +115,8 @@ def _valid_candidates(names: Any) -> Optional[Tuple[str, ...]]:
             return None
         if name not in unique:
             unique.append(name)
+            if len(unique) > MAX_CANDIDATES:
+                return None  # only grows from here; stopping keeps every membership test short
     if not 2 <= len(unique) <= MAX_CANDIDATES:
         return None
     return tuple(unique)
@@ -505,7 +501,10 @@ def gunzip_limited(data: bytes, limit: int = MAX_JSON_BYTES) -> bytes:
 
 
 def _check_json_depth(text: str, limit: int) -> None:
+    """Reject over-deep nesting and too many objects and arrays before json.loads builds them."""
+    max_containers = MAX_JSON_CONTAINERS
     depth = 0
+    containers = 0
     in_string = False
     skip_at = -1
     for match in _JSON_SPECIAL.finditer(text):
@@ -524,6 +523,9 @@ def _check_json_depth(text: str, limit: int) -> None:
             depth += 1
             if depth > limit:
                 raise ParseError(f"JSON nesting deeper than {limit} levels")
+            containers += 1
+            if containers > max_containers:
+                raise ParseError(f"map holds more than {max_containers} objects and arrays")
         elif char in "]}":
             depth -= 1
 
@@ -569,7 +571,10 @@ def _parse_candidates(value: Any, entries: Mapping[int, str], where: str) -> Dic
         ordinal = _parse_ordinal_key(key, where)
         if ordinal in entries:
             raise ParseError(f"{where}: ordinal {ordinal} has both a name and candidates")
-        unique = _valid_candidates(names)
+        # Duplicates are rejected below, so a list longer than the limit can never pass.
+        unique = None
+        if isinstance(names, list) and len(names) <= MAX_CANDIDATES:
+            unique = _valid_candidates(names)
         if unique is None or len(unique) != len(names):
             raise ParseError(f"{where}: candidates of ordinal {ordinal} must be 2 to {MAX_CANDIDATES} "
                              f"distinct valid names")
@@ -652,46 +657,6 @@ def decode_document(data: BytesLike) -> MapDocument:
     return _document_from_object(payload)
 
 
-# ---------------------------------------------------------------------------------------------- files
-
-
-def read_limited(path: Union[str, "os.PathLike[str]"], limit: int = MAX_FILE_BYTES) -> bytes:
-    """Read at most ``limit`` bytes of a file; ParseError when it is larger.  OSError propagates."""
-    with open(path, "rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ParseError(f"{os.fspath(path)} is larger than {limit} bytes")
-    return data
-
-
-def load_map_file(path: Union[str, "os.PathLike[str]"]) -> MapDocument:
-    return decode_document(read_limited(path, MAX_FILE_BYTES))
-
-
-def save_map_file(path: Union[str, "os.PathLike[str]"], document: MapDocument,
-                  *, compressed: Optional[bool] = None) -> int:
-    """Write ``document`` atomically; gzip when ``compressed`` (default: path ends in ``.gz``)."""
-    target = os.fspath(path)
-    if compressed is None:
-        compressed = target.lower().endswith(".gz")
-    blob = encode_document(document)
-    if compressed:
-        blob = compress(blob)
-    directory = os.path.dirname(os.path.abspath(target))
-    handle, temporary = tempfile.mkstemp(prefix=".ordinal-map-", dir=directory)
-    try:
-        with os.fdopen(handle, "wb") as out:
-            out.write(blob)
-        os.replace(temporary, target)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
-    return len(blob)
-
-
 # ---------------------------------------------------------------------------------------------- PE-derived maps
 
 
@@ -755,51 +720,8 @@ def table_from_pe(module_name: Optional[str], pe_data: BytesLike, *, layout: str
 def build_from_pe(module_name: Optional[str], pe_data: BytesLike, *, layout: str = "file") -> Dict[Key, str]:
     """``{(module, ordinal): name}`` for every named export of a PE image.
 
-    ``module_name`` may be a file name or path ("C:/Windows/System32/WS2_32.dll");
+    ``module_name`` may be a file name or a path to it ("WS2_32.dll", "dlls/WS2_32.dll");
     when empty, the DLL name recorded in the export directory is used.
     """
     table = table_from_pe(module_name, pe_data, layout=layout, forwarders=False)
     return {(table.module, ordinal): name for ordinal, name in table.ordinals}
-
-
-# ---------------------------------------------------------------------------------------------- bundled data
-
-
-def bundled_modules(data_dir: Optional[Path] = None) -> List[str]:
-    """Modules with a bundled map, sorted."""
-    directory = Path(data_dir) if data_dir is not None else DATA_DIR
-    try:
-        names = [entry.name for entry in directory.iterdir() if entry.is_file()]
-    except OSError:
-        return []
-    modules = []
-    for name in names:
-        if name.endswith(BUNDLED_SUFFIX):
-            stem = name[: -len(BUNDLED_SUFFIX)]
-            if stem and normalize_module_name(stem) == stem:
-                modules.append(stem)
-    return sorted(modules)
-
-
-def load_bundled_document(module: str, data_dir: Optional[Path] = None) -> MapDocument:
-    """The bundled document of one module; KeyError when there is none."""
-    directory = Path(data_dir) if data_dir is not None else DATA_DIR
-    normalized = normalize_module_name(module)
-    if normalized not in bundled_modules(directory):
-        raise KeyError(module)
-    return load_map_file(directory / f"{normalized}{BUNDLED_SUFFIX}")
-
-
-def load_bundled_maps(arch: str = "", modules: Optional[Iterable[str]] = None,
-                      data_dir: Optional[Path] = None, *, origin: str = "bundled") -> OrdinalMap:
-    """Bundled lookups for ``arch`` (see :meth:`MapDocument.ordinal_map`), optionally for some modules only."""
-    available = bundled_modules(data_dir)
-    if modules is None:
-        selected: Sequence[str] = available
-    else:
-        wanted = {normalize_module_name(m) for m in modules}
-        selected = [m for m in available if m in wanted]
-    result = OrdinalMap()
-    for module in selected:
-        result.update_from(load_bundled_document(module, data_dir).ordinal_map(arch, origin=origin))
-    return result

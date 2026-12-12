@@ -20,6 +20,7 @@ from __future__ import annotations
 import bisect
 import struct
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from .byte_reader import ByteReader, BytesLike
@@ -32,10 +33,12 @@ __all__ = [
     "MAX_DLL_NAME_LENGTH",
     "MAX_EXPORT_FUNCTIONS",
     "MAX_EXPORT_NAMES",
+    "MAX_EXPORT_STRING_BYTES",
     "MAX_FORWARDER_LENGTH",
     "MAX_INPUT_SIZE",
     "MAX_NAME_LENGTH",
     "MAX_SECTIONS",
+    "MAX_UNDECODABLE_BYTES",
     "MAX_WARNINGS",
     "PEHeaders",
     "SectionHeader",
@@ -59,6 +62,11 @@ MAX_DLL_NAME_LENGTH = 1024
 MAX_FORWARDER_LENGTH = MAX_DLL_NAME_LENGTH + 1 + MAX_NAME_LENGTH
 #: Further warnings are summarised in one final line.
 MAX_WARNINGS = 64
+#: Raw bytes of the distinct export names and forwarder strings read from one image (the largest
+#: real DLLs hold a few MiB).
+MAX_EXPORT_STRING_BYTES = 32 * 1024 * 1024
+#: Of those, bytes in strings that are not valid UTF-8 (decoded with escapes, which is slow).
+MAX_UNDECODABLE_BYTES = 1024 * 1024
 
 _PE32 = 0x10B
 _PE32_PLUS = 0x20B
@@ -67,7 +75,7 @@ _SECTION_HEADER_SIZE = 40
 _MAX_RVA = 1 << 32
 _LAYOUTS = ("file", "image")
 
-_MACHINE_ARCH = {
+_MACHINE_ARCH = MappingProxyType({
     0x014C: "x86",
     0x8664: "x64",
     0xAA64: "arm64",
@@ -77,7 +85,7 @@ _MACHINE_ARCH = {
     0x01C2: "arm",  # Thumb
     0x01C4: "arm",  # ARMNT
     0x0200: "ia64",
-}
+})
 
 
 def machine_arch(machine: int) -> str:
@@ -193,6 +201,34 @@ class _Warnings:
 
 def _decode(raw: bytes) -> str:
     return raw.decode("utf-8", "backslashreplace")
+
+
+class _StringBudget:
+    """Decodes the export names and forwarder strings of one image within a byte budget.
+
+    Callers decode each distinct RVA once; this object bounds the bytes those
+    distinct strings may hold, and the share of them that needs the slow
+    escaping decoder.
+    """
+
+    __slots__ = ("total", "undecodable")
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.undecodable = 0
+
+    def decode(self, raw: bytes) -> str:
+        self.total += len(raw)
+        if self.total > MAX_EXPORT_STRING_BYTES:
+            raise ParseError(f"export names and forwarders exceed {MAX_EXPORT_STRING_BYTES} bytes")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            self.undecodable += len(raw)
+            if self.undecodable > MAX_UNDECODABLE_BYTES:
+                raise ParseError(f"export names and forwarders hold more than {MAX_UNDECODABLE_BYTES} bytes "
+                                 "that are not UTF-8") from None
+            return raw.decode("utf-8", "backslashreplace")
 
 
 def _reader(data: Union[BytesLike, ByteReader]) -> ByteReader:
@@ -418,6 +454,10 @@ def _parse_export_directory(data: Union[BytesLike, ByteReader], layout: str) -> 
             raise ParseError("export address table RVA is zero")
         functions = _u32_array(space.read(functions_rva, 4 * function_count, "export address table"))
 
+    # Many pointers may share one string: decode each RVA once, within one budget for the image.
+    strings = _StringBudget()
+    name_cache: Dict[int, str] = {}
+    forwarder_cache: Dict[int, Optional[str]] = {}
     names_by_index: Dict[int, List[str]] = {}
     if name_count:
         name_pointers: Tuple[int, ...] = ()
@@ -435,15 +475,18 @@ def _parse_export_directory(data: Union[BytesLike, ByteReader], layout: str) -> 
             if index >= function_count:
                 warnings.add(f"name #{position} refers to EAT index {index} beyond NumberOfFunctions")
                 continue
-            try:
-                name = space.cstring(pointer, MAX_NAME_LENGTH, "export name")
-            except ParseError as exc:
-                warnings.add(f"name #{position} unreadable: {exc}")
-                continue
-            if not name:
-                warnings.add(f"name #{position} is empty")
-                continue
-            names_by_index.setdefault(index, []).append(_decode(name))
+            decoded = name_cache.get(pointer)
+            if decoded is None:
+                try:
+                    name = space.cstring(pointer, MAX_NAME_LENGTH, "export name")
+                except ParseError as exc:
+                    warnings.add(f"name #{position} unreadable: {exc}")
+                    continue
+                if not name:
+                    warnings.add(f"name #{position} is empty")
+                    continue
+                decoded = name_cache[pointer] = strings.decode(name)
+            names_by_index.setdefault(index, []).append(decoded)
 
     forward_end = export_rva + export_size
     entries: List[ExportEntry] = []
@@ -454,10 +497,15 @@ def _parse_export_directory(data: Union[BytesLike, ByteReader], layout: str) -> 
         is_forwarder = rva != 0 and export_rva <= rva < forward_end
         forwarder: Optional[str] = None
         if is_forwarder:
-            try:
-                forwarder = _decode(space.cstring(rva, MAX_FORWARDER_LENGTH, "forwarder string")) or None
-            except ParseError as exc:
-                warnings.add(f"forwarder of ordinal {base + index} unreadable: {exc}")
+            if rva in forwarder_cache:
+                forwarder = forwarder_cache[rva]
+            else:
+                try:
+                    raw_forwarder = space.cstring(rva, MAX_FORWARDER_LENGTH, "forwarder string")
+                except ParseError as exc:
+                    warnings.add(f"forwarder of ordinal {base + index} unreadable: {exc}")
+                else:
+                    forwarder = forwarder_cache[rva] = strings.decode(raw_forwarder) or None
         ordinal = base + index
         if names:
             entries.extend(ExportEntry(name, ordinal, rva, is_forwarder, forwarder) for name in names)

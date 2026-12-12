@@ -1,5 +1,6 @@
 """Where the adapter finds ordinal maps: DLLs (by architecture and file name), map files, forwarders, aliases."""
 
+import dataclasses
 import os
 
 import binaryninja as bn
@@ -7,10 +8,13 @@ import pytest
 
 from ordinal_resolver import bn_adapter as adapter
 from ordinal_resolver.core.errors import ParseError
-from ordinal_resolver.core.ordinal_map import MapDocument, MapTable, save_map_file
+from ordinal_resolver.core.ordinal_map import MapDocument, MapTable
+from ordinal_resolver.map_files import save_map_file
 from pdb_synth import archive, member, short_import
 from pe_synth import Export, build_pe, named
 from fake_views import IAT, make_view
+from sample_maps import options as with_sample
+from sample_maps import path as sample_map
 
 
 def write_dll(path, exports, dll_name, **kwargs):
@@ -25,7 +29,7 @@ def write_dll(path, exports, dll_name, **kwargs):
 def test_search_path_dll_of_another_architecture_is_skipped(tmp_path):
     x64 = write_dll(tmp_path / "System32" / "ws2_32.dll", [named(77, "From64")], "WS2_32.dll", pe32_plus=True)
     write_dll(tmp_path / "SysWOW64" / "ws2_32.dll", [named(77, "From32")], "WS2_32.dll")
-    options = adapter.Options(dll_search_paths=(str(tmp_path / "System32"), str(tmp_path / "SysWOW64")))
+    options = with_sample(dll_search_paths=(str(tmp_path / "System32"), str(tmp_path / "SysWOW64")))
     bv = make_view()  # x86
     sources = adapter.load_maps(bv, ["ws2_32"], options)
     assert sources.maps.lookup("ws2_32", 77) == "From32"
@@ -88,6 +92,48 @@ def test_find_dll_prefers_the_import_file_name(tmp_path, monkeypatch):
     assert os.path.basename(adapter.find_dll(str(tmp_path), "vendor")) == "Vendor.DLL"
 
 
+def test_inspected_dlls_keep_no_file_bytes(tmp_path):
+    dll = write_dll(tmp_path / "ws2_32.dll", [named(77, "WSAFromTheDll")], "WS2_32.dll")
+    info = adapter.inspect_dll(dll)
+    assert [f.name for f in dataclasses.fields(info)] == ["path", "directory", "modules"]
+    assert not any(isinstance(getattr(info, f.name), (bytes, bytearray, memoryview))
+                   for f in dataclasses.fields(info))
+    assert info.modules == ("ws2_32",) and info.arch == "x86"
+
+
+def test_each_search_directory_is_listed_once_per_run(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory in (first, second):
+        directory.mkdir()
+        (directory / "readme.txt").write_bytes(b"x")
+    write_dll(second / "Vendor19.Dll", [named(1, "VendorOne")], "vendor19.dll")
+    listed = []
+    real_scandir = os.scandir
+
+    def scandir(path):
+        listed.append(os.path.basename(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(adapter.os, "scandir", scandir)
+    monkeypatch.setattr(adapter.os.path, "isfile", lambda path: False)  # case-sensitive file system: scan
+    modules = [f"vendor{index:02}" for index in range(20)]
+    options = adapter.Options(dll_search_paths=(str(first), str(second)))
+    sources = adapter.load_maps(make_view(), modules, options)
+    assert sorted(listed) == ["first", "second"]
+    assert sources.maps.lookup("vendor19", 1) == "VendorOne"
+
+
+def test_dlls_are_looked_up_for_a_limited_number_of_modules(tmp_path, monkeypatch):
+    for name in ("a", "b", "c"):
+        write_dll(tmp_path / f"{name}.dll", [named(1, f"{name}_one")], f"{name}.dll")
+    monkeypatch.setattr(adapter, "MAX_DLL_MODULES", 2)
+    sources = adapter.load_maps(make_view(), ["c", "b", "a"], adapter.Options(dll_search_paths=(str(tmp_path),)))
+    assert sources.maps.lookup("a", 1) == "a_one" and sources.maps.lookup("b", 1) == "b_one"
+    assert sources.maps.lookup("c", 1) is None
+    assert "3 modules to name; DLLs were looked up for the first 2 (alphabetically) only, the maps cover them all" \
+        in sources.notes
+
+
 def test_import_file_names_come_from_loader_metadata_and_external_libraries():
     bv = make_view()
     bv.add_external_library("WINSPOOL.DRV")
@@ -99,7 +145,7 @@ def test_import_file_names_come_from_loader_metadata_and_external_libraries():
 def test_drv_import_is_resolved_from_a_search_path(tmp_path):
     write_dll(tmp_path / "WINSPOOL.DRV", [named(125, "EnumPrinterDataW")], "WINSPOOL.DRV")
     bv = make_view(imports=(("WINSPOOL.DRV", 125),))
-    adapter.resolve_view(bv, adapter.Options(dll_search_paths=(str(tmp_path),), use_bundled=False))
+    adapter.resolve_view(bv, adapter.Options(dll_search_paths=(str(tmp_path),)))
     assert bv.get_symbol_at(IAT).raw_name == "EnumPrinterDataW"
 
 
@@ -128,7 +174,7 @@ def test_broken_external_libraries_are_ignored():
     bv = make_view()
     bv.get_external_libraries = lambda: [BrokenLibrary()]
     assert adapter.import_file_names(bv)["ws2_32"] == ["WS2_32.dll"]
-    assert adapter.load_maps(bv, ["ws2_32"], adapter.Options()).maps.lookup("ws2_32", 23) == "socket"
+    assert adapter.load_maps(bv, ["ws2_32"], with_sample()).maps.lookup("ws2_32", 23) == "socket"
 
     def explode():
         raise RuntimeError("no API")
@@ -253,8 +299,7 @@ def test_probe_source(tmp_path):
 def test_by_name_forwarders_name_ordinal_only_exports(tmp_path):
     write_dll(tmp_path / "shlwapi.dll", [named(1, "Plain"), Export(2, forwarder="USER32.AppendMenuW")],
               "SHLWAPI.dll")
-    sources = adapter.load_maps(make_view(), ["shlwapi"], adapter.Options(dll_search_paths=(str(tmp_path),),
-                                                                          use_bundled=False))
+    sources = adapter.load_maps(make_view(), ["shlwapi"], adapter.Options(dll_search_paths=(str(tmp_path),)))
     assert sources.maps.lookup("shlwapi", 2) == "AppendMenuW"
     assert any("1 ordinal-only forwarder(s) named after their target" in d for d in sources.descriptions)
 
@@ -262,9 +307,9 @@ def test_by_name_forwarders_name_ordinal_only_exports(tmp_path):
 def test_chosen_dll_with_forwarders(tmp_path):
     dll = write_dll(tmp_path / "shlwapi.dll", [Export(9000, forwarder="USER32.AppendMenuW"),
                                                Export(9001, forwarder="WS2_32.#23")], "SHLWAPI.dll")
-    sources = adapter.load_maps(make_view(), ["shlwapi"], adapter.Options(use_bundled=True), dll)
+    sources = adapter.load_maps(make_view(), ["shlwapi"], with_sample(), dll)
     assert sources.maps.lookup("shlwapi", 9000) == "AppendMenuW"
-    assert sources.maps.lookup("shlwapi", 9001) == "socket"  # through the bundled ws2_32 map
+    assert sources.maps.lookup("shlwapi", 9001) == "socket"  # through the ws2_32 table of the map file
     assert "1 ordinal-only forwarder(s) named after their target" in sources.descriptions[0]
 
 
@@ -272,22 +317,22 @@ def test_by_ordinal_forwarders_are_named_through_the_target_map(tmp_path):
     write_dll(tmp_path / "wsock32.dll", [Export(3000, forwarder="WS2_32.#23"), Export(3001, forwarder="WS2_32.#9999"),
                                          Export(3002, forwarder="WSOCK32.#3000")], "WSOCK32.dll")
     bv = make_view(imports=(("WSOCK32.dll", 3000), ("WSOCK32.dll", 3002)))
-    sources = adapter.load_maps(bv, ["wsock32"], adapter.Options(dll_search_paths=(str(tmp_path),)))
+    sources = adapter.load_maps(bv, ["wsock32"], with_sample(dll_search_paths=(str(tmp_path),)))
     # ws2_32 is loaded because the forwarder targets it, even though the view does not import it.
     assert sources.maps.lookup("wsock32", 3000) == "socket"
     assert sources.maps.lookup("wsock32", 3002) == "socket"  # a chain of two forwarders
     assert sources.maps.lookup("wsock32", 3001) is None
     origin = sources.maps.origin("wsock32", 3000)
-    assert origin.endswith("forwarded to ws2_32!#23 (bundled)") and "wsock32.dll" in origin.lower()
+    assert origin.endswith(f"forwarded to ws2_32!#23 ({sample_map()})") and "wsock32.dll" in origin.lower()
     assert any("forwarded by ordinal, named through the target module's map" in d for d in sources.notes)
 
 
 def test_module_aliases(tmp_path):
     bv = make_view(imports=(("ws2_old.dll", 23),))
-    options = adapter.Options(module_aliases=(("WS2_OLD.dll", "ws2_32"), ("same", "same"), ("", "x")))
+    options = with_sample(module_aliases=(("WS2_OLD.dll", "ws2_32"), ("same", "same"), ("", "x")))
     sources = adapter.load_maps(bv, ["ws2_old"], options)
     assert sources.maps.lookup("ws2_old", 23) == "socket"
-    assert sources.maps.origin("ws2_old", 23) == "bundled via alias ws2_old=ws2_32"
+    assert sources.maps.origin("ws2_old", 23) == f"{sample_map()} via alias ws2_old=ws2_32"
     assert any(d.startswith("module alias ws2_old = ws2_32: ") for d in sources.notes)
     adapter.resolve_view(bv, options)
     assert bv.get_symbol_at(IAT).raw_name == "socket"
@@ -303,6 +348,22 @@ def test_aliases_carry_candidates(tmp_path):
 
 
 def test_verify_map_covers_modules_imported_by_ordinal():
-    sources = adapter.load_maps(make_view(), [], adapter.Options(), verify_modules=["oleaut32"])
+    sources = adapter.load_maps(make_view(), [], with_sample(), verify_modules=["oleaut32"])
     assert sources.verify.lookup("oleaut32", 2) == "SysAllocString" and len(sources.maps) == 0
-    assert adapter.load_maps(make_view(), [], adapter.Options(use_bundled=False)).verify is None
+    assert sources.verify.origin("oleaut32", 2) == sample_map()
+    assert sources.verify.lookup("ws2_32", 23) is None  # only the modules asked for
+    assert adapter.load_maps(make_view(), [], adapter.Options(), verify_modules=["oleaut32"]).verify is None
+
+
+def test_verify_map_follows_the_view_architecture(tmp_path):
+    path = tmp_path / "mfc.json"
+    save_map_file(path, MapDocument.create([MapTable.create("mfc42", "x64", {5: "Five64"}),
+                                            MapTable.create("mfc42", "any", {5: "FiveAny", 6: "Six"})]))
+    configured = adapter.Options(map_paths=(str(path),))
+    x86 = adapter.load_maps(make_view(), [], configured, verify_modules=["mfc42"]).verify
+    x64 = adapter.load_maps(make_view(arch="x86_64"), [], configured, verify_modules=["mfc42"]).verify
+    assert (x86.lookup("mfc42", 5), x64.lookup("mfc42", 5), x64.lookup("mfc42", 6)) == ("FiveAny", "Five64", "Six")
+    broken = tmp_path / "broken.json"
+    broken.write_bytes(b"{")
+    unreadable = adapter.load_maps(make_view(), [], adapter.Options(map_paths=(str(broken),)), verify_modules=["x"])
+    assert unreadable.verify is None and unreadable.errors

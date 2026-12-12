@@ -1,10 +1,12 @@
-"""Read any supported ordinal-map source file into a :class:`~ordinal_resolver.core.ordinal_map.MapDocument`.
+"""Turn the bytes of any supported ordinal-map source into a :class:`~ordinal_resolver.core.ordinal_map.MapDocument`.
 
 Supported sources, recognised by content first and by extension second:
 
 * map documents (``.json``, ``.json.gz``) -- see :mod:`ordinal_resolver.core.ordinal_map`;
 * COFF import libraries (``.lib``) -- their import-by-ordinal objects;
 * module-definition files (``.def``) -- their ``@ordinal`` exports.
+
+Reading the files is up to the caller (:mod:`ordinal_resolver.map_files`).
 """
 
 from __future__ import annotations
@@ -12,11 +14,12 @@ from __future__ import annotations
 import os
 from typing import Union
 
+from .byte_reader import BytesLike
 from .errors import ParseError
 from .import_lib import def_table, is_import_library, tables_from_import_library
-from .ordinal_map import MAX_FILE_BYTES, MapDocument, decode_document, read_limited
+from .ordinal_map import MAX_FILE_BYTES, MapDocument, decode_document
 
-__all__ = ["MAX_LIBRARY_BYTES", "SOURCE_SUFFIXES", "is_map_source_name", "load_map_source", "source_kind"]
+__all__ = ["MAX_LIBRARY_BYTES", "SOURCE_SUFFIXES", "is_map_source_name", "map_source_from_bytes", "source_kind"]
 
 #: Map-source file names (compared case-insensitively).
 SOURCE_SUFFIXES = (".json", ".json.gz", ".lib", ".def")
@@ -38,19 +41,15 @@ def source_kind(path: Union[str, "os.PathLike[str]"]) -> str:
     return "map"
 
 
-def load_map_source(path: Union[str, "os.PathLike[str]"]) -> MapDocument:
-    """The ordinal tables of a map, import library or module-definition file.
+def map_source_from_bytes(name: str, data: BytesLike) -> MapDocument:
+    """The ordinal tables of a map, import library or module-definition file named ``name`` (a base name).
 
-    Raises ParseError for malformed or unsupported content and OSError when
-    the file cannot be read.
+    Raises ParseError for malformed or unsupported content.
     """
-    name = os.path.basename(os.fspath(path))
-    limit = MAX_LIBRARY_BYTES if name.lower().endswith(".lib") else MAX_FILE_BYTES
-    data = read_limited(path, limit)
     if is_import_library(data):
         tables = tables_from_import_library(data, f"import library {name}")
         return MapDocument.create(tables, f"import-by-ordinal entries of {name}")
-    if data[:2] == b"MZ":
+    if bytes(data[:2]) == b"MZ":
         raise ParseError("this is a PE image, not a map: add its directory to 'DLL search paths' or use "
                          "'Resolve Ordinal Imports Using DLL...'")
     if name.lower().endswith(".def"):

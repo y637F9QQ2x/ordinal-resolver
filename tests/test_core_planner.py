@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ordinal_resolver.core.ordinal_map import OrdinalMap, load_bundled_maps
+from ordinal_resolver.core.ordinal_map import OrdinalMap
 from ordinal_resolver.core.planner import (
     FOLDED_FIRST,
     NOTE_MISMATCH,
@@ -22,6 +22,7 @@ from ordinal_resolver.core.planner import (
     modules_of,
     plan_renames,
 )
+from sample_maps import DOCUMENT as SAMPLE
 
 MAPS = {("ws2_32", 19): "send", ("ws2_32", 23): "socket", ("oleaut32", 2): "SysAllocString"}
 
@@ -127,13 +128,14 @@ def test_modules_of():
         "mfc42", "oleaut32", "ws2_32"]
 
 
-def test_plan_against_bundled_maps():
+def test_plan_against_a_map_document():
     names = ["Ordinal_WS2_32_19", "Ordinal_WS2_32_23", "Ordinal_OLEAUT32_2", "Ordinal_MFC42_1575",
-             "Ordinal_COMCTL32_17", "Ordinal_MSVBVM60_595"]
-    actions = plan_renames(names, load_bundled_maps("x86", modules_of(names)))
-    assert [a.new_name for a in actions] == [
-        "send", "socket", "SysAllocString", "?AfxWinInit@@YGHPAUHINSTANCE__@@0PADH@Z", "InitCommonControls",
-        "rtcMsgBox"]
+             "Ordinal_COMCTL32_17"]
+    plan = build_plan(names, SAMPLE.ordinal_map("x86", modules_of(names), origin="sample"))
+    assert [a.new_name for a in plan.actions] == ["send", "socket", "SysAllocString",
+                                                  "?AfxWinInit@@YGHPAUHINSTANCE__@@0PADH@Z"]
+    assert {a.origin for a in plan.actions} == {"sample"}
+    assert [(u.module, u.reason) for u in plan.unresolved] == [("comctl32", REASON_NO_MAP)]
 
 
 def test_plan_is_deterministic():
@@ -160,7 +162,7 @@ def test_origin_is_carried_into_the_action():
 
 def _folded_maps():
     maps = OrdinalMap()
-    maps.add_candidates("mfc42", 300, ["?A@@YAXXZ", "?B@@YAXXZ", "?C@@YAXXZ"], origin="bundled")
+    maps.add_candidates("mfc42", 300, ["?A@@YAXXZ", "?B@@YAXXZ", "?C@@YAXXZ"], origin="vendor.lib")
     maps.add("mfc42", 301, "?D@@YAXXZ")
     return maps
 
@@ -175,7 +177,7 @@ def test_folded_ordinals_are_reported_by_default():
 def test_folded_ordinals_can_take_the_first_candidate():
     plan = build_plan(["j_Ordinal_MFC42_300", "Ordinal_MFC42_301"], _folded_maps(), folded=FOLDED_FIRST)
     first, second = plan.actions
-    assert (first.new_name, first.target, first.origin) == ("j_?A@@YAXXZ", "?A@@YAXXZ", "bundled")
+    assert (first.new_name, first.target, first.origin) == ("j_?A@@YAXXZ", "?A@@YAXXZ", "vendor.lib")
     assert first.note == "identical code folding; the same code is also ?B@@YAXXZ, ?C@@YAXXZ"
     assert second.new_name == "?D@@YAXXZ" and second.note == ""
     with pytest.raises(ValueError):
@@ -183,35 +185,35 @@ def test_folded_ordinals_can_take_the_first_candidate():
 
 
 def test_mismatched_existing_names_are_listed():
-    verify = OrdinalMap(origin="bundled")
-    verify.add("ws2_32", 115, "WSAStartup", origin="bundled")
-    verify.add("ws2_32", 23, "socket", origin="bundled")
-    verify.add("ws2_32", 50, "9th", origin="bundled")
+    verify = OrdinalMap(origin="vendor.lib")
+    verify.add("ws2_32", 115, "WSAStartup", origin="vendor.lib")
+    verify.add("ws2_32", 23, "socket", origin="vendor.lib")
+    verify.add("ws2_32", 50, "9th", origin="vendor.lib")
     symbols = [
         ImportSymbol("WSAStartupBogus", 0x10, "WS2_32", 115, "ImportAddressSymbol", True),
         ImportSymbol("WSAStartupBogus", 0x10, "WS2_32", 115, "ImportAddressSymbol", True),  # duplicate: once
         ImportSymbol("socket", 0x14, "WS2_32", 23, "ImportAddressSymbol", True),  # agrees
         ImportSymbol("_9th", 0x18, "WS2_32", 50, "ImportAddressSymbol", True),  # agrees after the loader prefix
         ImportSymbol("CreateFileW", 0x1C, "KERNEL32", 0x89, "ImportAddressSymbol", False),  # imported by name
-        ImportSymbol("Other", 0x20, "WS2_32", 116, "ImportAddressSymbol", True),  # no bundled entry
+        ImportSymbol("Other", 0x20, "WS2_32", 116, "ImportAddressSymbol", True),  # no entry in the map
         ImportSymbol("NoModule", 0x24, "", 115, "ExternalSymbol", True),
         ImportSymbol("NoOrdinal", 0x28, "WS2_32", 0, "ExternalSymbol", True),
     ]
     plan = build_plan(symbols, {}, verify=verify)
     assert plan.mismatches == (Mismatch("WSAStartupBogus", "ws2_32", 115, 0x10, "ImportAddressSymbol", "WSAStartup",
-                                        "bundled"),)
+                                        "vendor.lib"),)
     assert plan.actions == () and plan.ignored == 8
     assert build_plan(symbols, {}).mismatches == ()  # nothing to verify against
 
 
 def test_mismatched_names_can_be_renamed():
     verify = OrdinalMap()
-    verify.add("ws2_32", 115, "WSAStartup", origin="bundled")
+    verify.add("ws2_32", 115, "WSAStartup", origin="vendor.lib")
     plan = build_plan([ImportSymbol("Wrong", 0x10, "WS2_32", 115, "ImportAddressSymbol", True)], {}, verify=verify,
                       rename_mismatched=True)
     (action,) = plan.actions
     assert (action.old_name, action.new_name, action.target, action.origin, action.note) == (
-        "Wrong", "WSAStartup", "WSAStartup", "bundled", NOTE_MISMATCH)
+        "Wrong", "WSAStartup", "WSAStartup", "vendor.lib", NOTE_MISMATCH)
 
 
 def test_mapping_symbols_can_say_by_ordinal():

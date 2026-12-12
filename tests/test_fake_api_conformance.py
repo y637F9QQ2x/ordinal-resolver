@@ -188,6 +188,16 @@ def test_attributes_exist_in_the_real_api(file, cls, name, fake_class):
         f"the fake {fake_class.__name__} does not provide {name}"
 
 
+def test_the_real_settings_schema_has_the_aliases_property():
+    # The settings migration from "ordinalResolver.<name>" registers the old keys as "aliases" of the new ones.
+    classes = [n for n in _parse("settings.py").body if isinstance(n, ast.ClassDef) and n.name == "Settings"]
+    assert classes, "Settings not found in settings.py"
+    doc = ast.get_docstring(classes[0]) or ""
+    rows = [line.split() for line in doc.splitlines() if line.strip().startswith('"aliases"')]
+    assert rows and rows[0][1:3] == ["array", ":"], rows
+    assert "deprecated setting key" in doc
+
+
 def test_the_fake_data_variable_has_no_auto_attribute():
     # The real DataVariable has only auto_discovered; code relying on "auto" would misjudge user types.
     assert not hasattr(fake.DataVariable(0, fake.Type("int"), True), "auto")

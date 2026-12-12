@@ -4,19 +4,39 @@ A Binary Ninja helper that names PE imports made by ordinal.
 
 When Binary Ninja's PE loader meets an import by ordinal that none of its type
 libraries can name, it calls the import `Ordinal_<dll>_<n>`, for example
-`Ordinal_WS2_32_23`. Ordinal Resolver looks such placeholders up in ordinal
-maps and renames them (`Ordinal_WS2_32_23` becomes `socket`). It ships maps
-for 98 DLLs, built from Microsoft import libraries and symbols, and can read
-your own DLLs, import libraries (`.lib`) and module-definition files (`.def`).
+`Ordinal_WS2_32_23`. Ordinal Resolver looks such placeholders up in the
+sources you give it and renames them (`Ordinal_WS2_32_23` becomes `socket`).
+It reads ordinal maps, import libraries (`.lib`), module-definition files
+(`.def`) and DLLs. No ordinal data is bundled with it; see
+*Getting ordinal names*.
+
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or
+clone this repository into the Binary Ninja user plugin folder
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+```
+git clone https://github.com/y637F9QQ2x/ordinal-resolver
+```
+
+It needs Binary Ninja build 10601 or newer with Python 3, and no Python
+packages beyond the standard library.
 
 ## Quick start
 
 1. Open a PE file and let the initial analysis finish.
-2. Run **Plugins > Ordinal Resolver > Preview Ordinal Imports**. The report
+2. Tell the plugin where the names come from. For example, add the import
+   libraries of the DLLs the file imports by ordinal (such as `ws2_32.lib`
+   and `oleaut32.lib` from the `um\x86` or `um\x64` folder of your Windows
+   SDK) to *Extra ordinal maps* (`Settings > Ordinal Resolver`), or add a
+   folder that holds the DLLs to *DLL search paths*.
+   *Resolve Ordinal Imports Using DLL...* takes one file without any setting.
+3. Run **Plugins > Ordinal Resolver > Preview Ordinal Imports**. The report
    lists what would be renamed and why the rest cannot be; nothing changes
    yet. In the UI it then asks whether to apply the renames.
-3. Run **Plugins > Ordinal Resolver > Resolve Ordinal Imports** (or answer
-   *Yes* in step 2). All changes form one undo step.
+4. Run **Plugins > Ordinal Resolver > Resolve Ordinal Imports** (or answer
+   *Yes* in step 3). All changes form one undo step.
 
 Where the output goes:
 
@@ -24,8 +44,10 @@ Where the output goes:
   name, its symbols (IAT, extern, thunk), the source that supplied the name
   and, after a resolve, whether it was renamed. It also lists the unresolved
   imports with the reason, problems with the configured sources, sources that
-  disagree, and names Binary Ninja assigned that disagree with the bundled
-  maps.
+  disagree, and names Binary Ninja assigned that disagree with your ordinal
+  maps. Each table shows at most 2,000 rows (200 for the disagreeing
+  sources) and says how many more there are; the plain-text form of the
+  report lists them all.
 - **The Tags pane**: every import that stays unresolved gets an
   *Unresolved Ordinal Import* tag at its IAT slot, with the reason, so the
   leftovers form a work list. A later run replaces these tags when they
@@ -57,20 +79,26 @@ Where the output goes:
   is on, as the loader does. A data variable the user already typed is left
   alone.
 - Adds a comment at each renamed IAT slot (on by default), for example
-  `[ordinal-resolver] Ordinal_WS2_32_23 = ws2_32!#23 -> socket (bundled)`. A
-  comment the user wrote is never overwritten.
+  `[ordinal-resolver] Ordinal_WS2_32_23 = ws2_32!#23 -> socket (<source>)`,
+  where `<source>` is the map, import library or DLL that supplied the name.
+  A comment the user wrote is never overwritten.
 - Points the external location of a renamed symbol, when the view has one, at
   the resolved name, so navigation to an attached dependency follows it.
 - Applies all changes as one undo step. It also records them in the view's
-  metadata (`ordinal_resolver.renames`), so **Revert Resolved Names** can undo
-  them later, even after the undo history is gone.
+  metadata (`ordinal_resolver.state`, a versioned record of the renames, tags
+  and attached type libraries), so **Revert Resolved Names** can undo them
+  later, even after the undo history is gone. Records written by version
+  1.0.1 and earlier (`ordinal_resolver.renames`, `.tags`, `.type_libraries`)
+  are still read, and are moved to the new key the next time the plugin
+  records a change.
 - Checks imports by ordinal that Binary Ninja already named (from a type
-  library of some other build of the DLL) against the bundled maps, and lists
-  the ones that disagree. *Rename mismatched names* renames them as well.
-  Which imports are made by ordinal comes from the import tables of the file
-  the view was loaded from (the import lookup tables and the delay-load
-  import tables), because the loader relocates every IAT slot: in the view a
-  slot reads the address of its extern symbol, not the ordinal thunk.
+  library of some other build of the DLL) against the maps, import libraries
+  and `.def` files in *Extra ordinal maps*, and lists the ones that disagree.
+  *Rename mismatched names* renames them as well. Which imports are made by
+  ordinal comes from the import tables of the file the view was loaded from
+  (the import lookup tables and the delay-load import tables), because the
+  loader relocates every IAT slot: in the view a slot reads the address of its
+  extern symbol, not the ordinal thunk.
 - Leaves the view alone when a run has nothing to do: with nothing to rename
   and the tags already right, it adds no undo step and does not mark the
   database modified, so *Resolve automatically* does not change a database
@@ -82,11 +110,11 @@ All commands are under **Plugins > Ordinal Resolver**.
 
 | Command | Effect |
 | --- | --- |
-| Resolve Ordinal Imports | Rename placeholders using the configured and bundled maps (runs in the background, can be cancelled). |
-| Resolve Ordinal Imports Using DLL... | The same, but the DLL, import library or `.def` file you choose comes first. A DLL of another architecture than the view needs your confirmation; a file whose module name the view does not import asks which imported module it stands for. |
+| Resolve Ordinal Imports | Rename placeholders using the configured maps, import libraries, `.def` files and DLLs (runs in the background, can be cancelled; cancelling before the rename step changes nothing). |
+| Resolve Ordinal Imports Using DLL... | The same, but the DLL, import library or `.def` file you choose comes first. A DLL of another architecture than the view needs your confirmation; a file whose module name the view does not import asks which imported module it stands for. The chosen file is read in the background. |
 | Preview Ordinal Imports | Report what would be renamed, without changing the view, then offer to apply it. |
 | Revert Resolved Names | After a confirmation, restore every placeholder this plugin renamed, put back the data-variable types the renames replaced, and remove its comments and tags. Names and types you changed since are left alone, and the revert report says which. Type libraries attached for typing stay attached (see *Limitations*); the revert report names them. |
-| Export Ordinal Map From DLL or Import Library... | Save the ordinals of a DLL, an import library or a `.def` file as a map file and offer to add it to *Extra ordinal maps*. For a DLL with ordinal-only exports, a matching PDB next to it is used, or you are asked for one (GUID and age are checked). |
+| Export Ordinal Map From DLL or Import Library... | Save the ordinals of a DLL, an import library or a `.def` file as a map file and offer to add it to *Extra ordinal maps*. For a DLL with ordinal-only exports, a matching PDB next to it is used, or you are asked for one (GUID and age are checked). Runs in the background after you pick the file. |
 
 The first four commands are offered for PE views, one at a time per view.
 
@@ -97,15 +125,14 @@ The sources are tried in this order; the first one that knows a
 
 1. the file chosen in *Resolve Ordinal Imports Using DLL...*;
 2. map files, import libraries and `.def` files from the *Extra ordinal maps*
-   setting;
+   setting, in the order listed;
 3. a DLL for the module: the project file that backs the view's external
    library for it, then (with *Search next to the binary*) the analysed file's
    directory and its Binary Ninja project, then the *DLL search paths*. The
    DLL is found by the import's own file name (`WINSPOOL.DRV`) or by
    `<module>` with any PE extension. A DLL whose architecture differs from the
    view's is skipped with a note, so `System32` and `SysWOW64` can both be
-   listed;
-4. the bundled maps.
+   listed.
 
 When a lower-precedence source names an ordinal differently, the report lists
 the disagreement under *Sources disagree*. After the merge, *Module aliases*
@@ -115,12 +142,11 @@ through the target module's map.
 
 > **Caution: DLL-derived names are only right for the matching build.** The
 > named exports of a Windows DLL get their ordinals from the linker, and those
-> numbers change between builds and between architectures (ws2_32 x86 and x64
-> already disagree above ordinal 126). A DLL from *DLL search paths* or
-> *Resolve Ordinal Imports Using DLL...* gives correct names only when it is
-> the build (and architecture) the sample was linked against. Import
-> libraries, `.def` files and the bundled maps hold only ordinals fixed at
-> build time, which do not move.
+> numbers can change between builds and between architectures of the same
+> DLL. A DLL from *DLL search paths* or *Resolve Ordinal Imports Using DLL...*
+> gives correct names only when it is the build (and architecture) the sample
+> was linked against. Import libraries and `.def` files hold only ordinals
+> fixed when the DLL is built, which do not move.
 
 From a DLL the plugin takes its named exports and names its ordinal-only
 exports that are forwarded by name after the target (`USER32.AppendMenuW`
@@ -129,176 +155,52 @@ name-ordinal table (which holds unbiased indexes), aliases, forwarders and the
 section layout as the loader maps it. The parser uses bounds-checked reads and
 caps (96 sections, 65,536 functions or names, 4,096-byte names). Malformed
 input ends in a parse error or a warning, never in another exception; seeded
-fuzz tests check this, for the import-library, `.def` and PDB readers too. On
-the 5,929 DLLs in `System32` and `SysWOW64` of the development machine it
-agrees with `pefile`, except where pefile's own safety limits apply. Those
-limits shorten names beyond 512 bytes and stop listing after 8,192 entries or
-more than ten exports of one address, which cuts off the large MFC DLLs. The
-comparison is an opt-in test (`ORDINAL_RESOLVER_SLOW=1`); a shorter one
-checks twelve DLLs. Every test that reads the host's own Windows files
-(`System32`, `SysWOW64`, the Windows SDK) is opt-in with
+fuzz tests check this, for the import-library, `.def` and PDB readers too.
+Opt-in tests compare the export and import parsers with
+[pefile](https://github.com/erocarrera/pefile) on the DLLs and programs of
+the machine they run on, within the safety limits that pefile applies by
+design. Every test that reads the host's own Windows files (`System32`,
+`SysWOW64`, the Windows SDK) is opt-in with
 `ORDINAL_RESOLVER_REAL_BINARIES=1`, because those builds differ from one
-machine to the next; the default run uses synthetic PE images only.
+machine to the next; the default run uses synthetic data only.
 
-### Bundled maps
+### Getting ordinal names
 
-The maps only hold ordinals meant to be imported by number, because only
-those are stable from one build of a DLL to the next: the entries an import
-library imports by ordinal, and ordinal-only exports. msvbvm60 and the MFC
-DLLs also keep their named exports, since their ordinals are fixed for binary
-compatibility. The other named exports of the Windows DLLs get
-linker-assigned ordinals that move between builds, so they are not bundled.
-For example:
+No ordinal maps are bundled with Ordinal Resolver. Ordinal-to-name tables
+extracted from vendor files (import libraries, DLLs, symbol files) are not
+redistributed here, because their licence terms are not clear enough to share
+them. The plugin reads such files from your own installation instead:
 
-- ws2_32: 1 `accept`, 3 `closesocket`, 4 `connect`, 9 `htons`, 16 `recv`,
-  19 `send`, 23 `socket`, 115 `WSAStartup`, 116 `WSACleanup`
-- oleaut32: 2 `SysAllocString`, 6 `SysFreeString`, 9 `VariantClear`
-- comctl32: 17 `InitCommonControls`, 410 `SetWindowSubclass`
-- odbc32: 1 `SQLAllocConnect`; wldap32: the whole LDAP API
-- msvbvm60: 595 `rtcMsgBox`
-- mfc42 (x86): 1575 `?AfxWinInit@@YGHPAUHINSTANCE__@@0PADH@Z`
+- **Import libraries.** The import libraries of the Windows SDK (the `um\x86`,
+  `um\x64` and `um\arm64` folders of the SDK's `Lib` directory) and of the
+  Visual C++ MFC libraries record the ordinal of every function that is
+  imported by ordinal; these ordinals are fixed when the DLL is built. Add the
+  `.lib` files you need to *Extra ordinal maps*, or a folder that holds
+  copies of them (at most 256 map files are read from one folder).
+- **Module-definition files** with `name @ordinal` exports.
+- **DLLs**, through *DLL search paths*, *Search next to the binary* or
+  *Resolve Ordinal Imports Using DLL...*: their named exports, which are right
+  only for the matching build (see the caution above).
+- **A DLL and its PDB.** *Export Ordinal Map From DLL or Import Library...*
+  names ordinal-only exports from the DLL's public symbols and writes a map
+  file for *Extra ordinal maps*.
 
-Examined DLLs (import library, export table and public symbols):
+Several exports of a DLL sometimes share one address because the linker
+folded identical code (common in MFC). An exported map keeps such an ordinal
+with its candidate names (the `candidates` field of the map format): every
+candidate is the same machine code. By default the report and the tag list
+the candidates and the placeholder stays; with *Folded-code ordinals* set to
+`first`, the import is renamed after the first candidate and the comment
+names the others. An ordinal whose code more than 64 exports share (trivial
+stubs) keeps no list.
 
-| Module | Table | Ordinals | Built from |
-| --- | --- | --- | --- |
-| comctl32 | any | 97 | `comctl32.lib` (57) and public symbols of comctl32 5.82 and 6.10 (40) |
-| mfc100 | x64 | 12,732 | public symbols of mfc100.dll 10.0.30319.1 (x64 only on the build machine) (+455 folded) |
-| mfc100u | x64 | 12,821 | public symbols of mfc100u.dll 10.0.30319.1 (x64 only on the build machine) (+447 folded) |
-| mfc140u | x86 / x64 / arm64 | 14,482 / 14,103 / 14,103 | `mfc140u.lib` 14.51.36244 (x86, x64, arm64), which covers every export of mfc140u.dll |
-| mfc42 | x86 / x64 | 6,054 / 6,181 | public symbols and the 6 / 8 named exports of mfc42.dll 6.6.8063.0 (+346 / 335 folded) |
-| mfc42u | x86 / x64 | 6,079 / 6,231 | public symbols and the 6 / 8 named exports of mfc42u.dll 6.6.8063.0 (+318 / 274 folded) |
-| mfcm100 | x64 | 23 | public symbols of mfcm100.dll 10.0.30319.1 |
-| mfcm100u | x64 | 23 | public symbols of mfcm100u.dll 10.0.30319.1 |
-| msvbvm60 | any | 635 | export table of msvbvm60.dll 6.0.98.48 |
-| oleaut32 | any | 398 | `oleaut32.lib` (394) and public symbols for 4 ordinal-only exports |
-| shlwapi | any / x86 / x64 | 461 / 2 / 3 | SDK import libraries (154, including the OneCore umbrella libraries), names of ordinal-only forwarders (178 to 179), public symbols (130 to 132) |
-| ws2_32 | any | 48 | `ws2_32.lib` (Windows SDK 10.0.28000.0), import-by-ordinal entries |
-| wsock32 | any | 74 | `wsock32.lib`, import-by-ordinal entries |
-
-MFC 14 (Unicode, MBCS and debug builds), from the import libraries of the
-Visual C++ MFC packages, which cover every export:
-
-| Module | Table | Ordinals | Built from |
-| --- | --- | --- | --- |
-| mfc140 | x86 / x64 / arm64 | 14,396 / 14,022 / 14,022 | `mfc140.lib` 14.51.36244, import-by-ordinal entries |
-| mfc140d | x86 / x64 / arm64 | 16,939 / 16,529 / 16,529 | `mfc140d.lib` 14.51.36244, import-by-ordinal entries |
-| mfc140ud | x86 / x64 / arm64 | 17,074 / 16,659 / 16,659 | `mfc140ud.lib` 14.51.36244, import-by-ordinal entries |
-| mfcm140 | x86 / x64 | 23 / 23 | `mfcm140.lib` 14.51.36244, import-by-ordinal entries |
-| mfcm140d | x86 / x64 | 30 / 29 | `mfcm140d.lib` 14.51.36244, import-by-ordinal entries |
-| mfcm140u | x86 / x64 | 23 / 23 | `mfcm140u.lib` 14.51.36244, import-by-ordinal entries |
-| mfcm140ud | x86 / x64 | 30 / 29 | `mfcm140ud.lib` 14.51.36244, import-by-ordinal entries |
-
-<details>
-<summary>The 78 DLLs discovered from the Windows SDK 10.0.28000.0 import libraries (um/x86, um/x64, um/arm64)</summary>
-
-| Module | Table | Ordinals |
-| --- | --- | --- |
-| aclui | any | 6 |
-| activeds | any | 27 |
-| api-ms-win-dx-d3dkmt-l1-1-0 | any | 1 |
-| api-ms-win-dx-d3dkmt-l1-1-3 | any | 1 |
-| api-ms-win-dx-d3dkmt-l1-1-4 | any | 1 |
-| api-ms-win-shcore-path-l1-1-0 | any | 4 |
-| api-ms-win-shcore-scaling-l1-1-1 | any | 1 |
-| api-ms-win-shell-shdirectory-l1-1-0 | any | 3 |
-| apphelp | any | 1 |
-| cabinet | any | 26 |
-| certadm | any / x86 / x64 / arm64 | 27 / 12 / 12 / 12 |
-| chakra | any | 2 |
-| comsvcs | any | 2 |
-| crypt32 | any | 2 |
-| cscdll | any | 18 |
-| d2d1 | any | 13 |
-| d3d12 | any | 2 |
-| d3d9 | any | 2 |
-| dcomp | any | 6 |
-| devmgr | any | 23 |
-| directml | any | 2 |
-| dnsperf | any | 3 |
-| dsound | any | 10 |
-| dssec | any | 4 |
-| dsuiext | any | 33 |
-| dwmapi | any | 1 |
-| faultrep | any | 2 |
-| gameinput | any | 1 |
-| gpedit | any | 4 |
-| hlink | any | 28 |
-| hrtfapo | any | 5 |
-| icm32 | any | 21 |
-| input | any | 11 |
-| isolatedwindowsenvironmentutils | any / x86 / x64 | 3 / 4 / 4 |
-| mapi32 | any / x86 / x64 / arm64 | 112 / 20 / 1 / 1 |
-| mciole32 | any | 8 |
-| mdmregistration | x86 / x64 / arm64 | 1 / 1 / 1 |
-| mmdevapi | any | 33 |
-| mscms | any / x86 / x64 / arm64 | 19 / 2 / 2 / 2 |
-| msi | any | 290 |
-| msv1_0 | any | 2 |
-| msvfw32 | any | 1 |
-| nddeapi | any | 28 |
-| ntlanman | any / x86 / x64 / arm64 | 17 / 3 / 3 / 3 |
-| odbc32 | any | 155 |
-| odbcbcp | any | 28 |
-| ole32 | any | 6 |
-| olecli32 | any | 178 |
-| oledlg | any | 12 |
-| olepro32 | any | 7 |
-| olesvr32 | any | 23 |
-| prntvpt | any | 11 |
-| profapi | any | 17 |
-| propsys | any | 3 |
-| rasuser | x86 / x64 / arm64 | 5 / 5 / 5 |
-| scarddlg | any | 5 |
-| sfc | any | 9 |
-| shell32 | any | 154 |
-| twain_32 | any | 5 |
-| twinapi | any | 3 |
-| ualapi | any / x86 / x64 / arm64 | 3 / 3 / 3 / 3 |
-| urlmon | x86 / x64 / arm64 | 1 / 1 / 1 |
-| user32 | any / x86 / x64 / arm64 | 20 / 1 / 1 / 1 |
-| userenv | any | 20 |
-| uxtheme | any | 7 |
-| wcmapi | any | 3 |
-| windows.ui | any | 2 |
-| wininet | any | 28 |
-| winspool | any / x86 / x64 / arm64 | 29 / 13 / 13 / 13 |
-| wldap32 | any | 245 |
-| wldp | any / x86 / x64 / arm64 | 15 / 10 / 10 / 10 |
-| wsnmp32 | any | 49 |
-| xaudio2_8 | any / x86 | 7 / 4 |
-| xaudio2_9 | any | 10 |
-| xinput1_4 | any | 8 |
-| xolehlp | any / x86 / x64 / arm64 | 2 / 3 / 3 / 3 |
-| xpsdocumenttargetprint | x86 / x64 / arm64 | 1 / 1 / 1 |
-| xpsprint | x86 / x64 / arm64 | 2 / 2 / 2 |
-
-</details>
-
-The `any` table holds what x86 and x64 agree on; a table for one
-architecture holds what differs on it. arm64 data comes from the arm64 import
-libraries only. ARM64EC objects in those libraries are skipped, because they
+The `any` table of a map holds what applies on every architecture; a table
+for one architecture (`x86`, `x64`, `arm64`, `arm`) takes precedence over it
+in views of that architecture. Import libraries give one table per DLL and
+architecture. ARM64EC objects in import libraries are skipped, because they
 carry EC-mangled names and their own ordinals, and an ARM64EC image is not an
 arm64 view. In a view whose architecture is unknown, only the `any` tables
 apply.
-
-The MFC tables are per architecture, because x86, x64 and arm64 MFC builds
-number their exports differently. In mfc42, mfc42u, mfc100 and mfc100u,
-several exports sometimes share one address because the linker folded
-identical code. Such an ordinal is named only when exactly one candidate
-sorts, case-insensitively, between its resolved neighbours, which is the
-order in which MFC assigns ordinals. The generator checks this rule against
-`mfc140u.lib` on every run; on the current data it chose 3,878 names there
-with no wrong choice. A folded ordinal that the rule cannot name keeps its
-candidate names (the *folded* counts above): every candidate is the same
-machine code. By default the report and the tag list the candidates and the
-placeholder stays; with *Folded-code ordinals* set to `first`, the import is
-renamed after the first candidate and the comment names the others. An
-ordinal whose code more than 64 exports share (trivial stubs) keeps no list.
-
-`ordinal_resolver/core/data/PROVENANCE.md` lists every input (file versions,
-PDB signatures, SHA-256 prefixes) and the generator log.
-`tools/gen_bundled_maps.py` rebuilds the maps on Windows from those inputs.
 
 ## Map file format
 
@@ -326,8 +228,9 @@ Map files are UTF-8 JSON, optionally gzip-compressed (`.json.gz`):
 - `candidates` is optional: for ordinals without a name, 2 to 64 distinct
   names that share the ordinal's code.
 - Loading is strict. It rejects duplicate keys or tables, JSON nested more
-  than 8 levels deep, more than 1,024 tables or 2,000,000 entries, more than
-  16 MiB on disk, and more than 64 MiB after decompression.
+  than 8 levels deep, more objects and arrays than such a map can hold, more
+  than 1,024 tables or 2,000,000 entries, and more than 16 MiB on disk or
+  after decompression.
 
 *Extra ordinal maps* also accepts COFF import libraries (`.lib`, up to
 256 MiB; their import-by-ordinal objects, one table per DLL and architecture)
@@ -337,64 +240,134 @@ or Import Library...* converts any of these into a map file.
 
 ## Settings
 
+The settings are in the *Ordinal Resolver* group (`Settings > Ordinal Resolver`):
+
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `ordinalResolver.useBundledMaps` | `true` | Use the bundled maps (lowest precedence). |
-| `ordinalResolver.mapPaths` | `[]` | Map files, `.lib` and `.def` files, or directories of them (up to 256 files per directory; the report warns when more are present). |
-| `ordinalResolver.dllSearchPaths` | `[]` | Directories searched for the DLL of each imported module. The report notes directories that do not exist and modules whose DLL was not found. |
-| `ordinalResolver.searchNextToBinary` | `false` | Also search the analysed file's directory and its Binary Ninja project. |
-| `ordinalResolver.moduleAliases` | `[]` | `alias=module` entries for renamed copies of a DLL. |
-| `ordinalResolver.applyTypes` | `true` | Type the IAT slot and extern symbol. |
-| `ordinalResolver.addComments` | `true` | Comment renamed IAT slots. |
-| `ordinalResolver.addTags` | `true` | Tag unresolved imports. |
-| `ordinalResolver.foldedOrdinals` | `report` | `report` or `first` (see *Bundled maps*). |
-| `ordinalResolver.renameMismatched` | `false` | Also rename imports whose existing name disagrees with the bundled maps. |
-| `ordinalResolver.autoResolve` | `false` | Resolve automatically when the initial analysis of a PE file completes. The report appears only when the run changed the view (or failed to apply something), not each time a database is reopened. |
-| `ordinalResolver.showReport` | `true` | Show the report after resolving (a preview always shows one). |
+| `ordinal_resolver.mapPaths` | `[]` | *Extra ordinal maps*: map files, `.lib` and `.def` files, or directories of them (up to 256 files per directory; the report warns when more are present). |
+| `ordinal_resolver.dllSearchPaths` | `[]` | *DLL search paths*: directories searched for the DLL of each imported module. The report notes directories that do not exist and modules whose DLL was not found. |
+| `ordinal_resolver.searchNextToBinary` | `false` | *Search next to the binary*: also search the analysed file's directory and its Binary Ninja project. |
+| `ordinal_resolver.moduleAliases` | `[]` | *Module aliases*: `alias=module` entries for renamed copies of a DLL. |
+| `ordinal_resolver.applyTypes` | `true` | *Apply types*: type the IAT slot and extern symbol. |
+| `ordinal_resolver.addComments` | `true` | *Comment renamed IAT entries*. |
+| `ordinal_resolver.addTags` | `true` | *Tag unresolved imports*. |
+| `ordinal_resolver.foldedOrdinals` | `report` | *Folded-code ordinals*: `report` or `first` (see *Getting ordinal names*). |
+| `ordinal_resolver.renameMismatched` | `false` | *Rename mismatched names*: also rename imports whose existing name disagrees with *Extra ordinal maps*. |
+| `ordinal_resolver.autoResolve` | `false` | *Resolve automatically* when the initial analysis of a PE file completes. The report appears only when the run changed the view (or failed to apply something), not each time a database is reopened. |
+| `ordinal_resolver.showReport` | `true` | *Show report* after resolving (a preview always shows one). |
 
-The plugin makes no network connections. It reads files only from the bundled
-data, the configured paths, the analysed file's directory and project (when
-enabled) and the files you pick in its dialogs.
+Version 1.0.1 and earlier kept these settings under `ordinalResolver.<name>`.
+Each setting is registered with its old key as an alias (the `aliases`
+property of Binary Ninja's settings schema). Binary Ninja then reads a value
+saved under the old key as the new setting and saves it under the new key
+from then on, so no setting is lost on upgrade (version 1.0.1 would not find
+it again after a downgrade). *Use bundled maps*
+(`ordinalResolver.useBundledMaps`) was removed together with the bundled
+maps.
+
+The plugin makes no network connections. It reads files only from the
+configured paths, the analysed file's directory and project (when enabled)
+and the files you pick in its dialogs. A PDB next to a DLL is looked for
+under the name the DLL's debug record gives, but only inside the DLL's own
+folder. It writes only the map files you save with the export command.
 
 ## Limitations
 
-- An import Binary Ninja already named is only checked against the bundled
-  maps; it is renamed only with *Rename mismatched names*. The check needs the
-  view's raw file (a database keeps it); without one, or for a file larger
-  than 512 MiB, only an IAT slot without a relocation is trusted, so such
-  imports are usually not checked.
+- No ordinal maps are bundled. Imports are named only from a map, an import
+  library, a `.def` file or a DLL that you configure or choose. Ordinal-only
+  exports cannot be named from a DLL's export table alone; export a map with
+  the DLL's PDB, or use its import library.
+- An import Binary Ninja already named is only checked against
+  *Extra ordinal maps* (nothing is checked when that setting is empty); it is
+  renamed only with *Rename mismatched names*. The check needs the view's raw
+  file (a database keeps it); without one, or for a file larger than
+  512 MiB, only an IAT slot without a relocation is trusted, so such imports
+  are usually not checked.
 - A platform type library attached to type a renamed import stays attached
   after *Revert Resolved Names*: the Binary Ninja 6.0 API offers no way to
   detach a type library. It only makes the library's types available;
   the revert report and the log name every such library.
-- The bundled maps reflect the builds listed in `PROVENANCE.md`. A DLL that is
-  not bundled needs a map file, an import library, a `.def` file, a DLL search
-  path or the *Using DLL...* command. Ordinal-only exports cannot be named
-  from a DLL's export table alone; export a map with the DLL's PDB, or use its
-  import library.
-- mfc40.dll and mfc40u.dll (MFC 4.x) are not bundled: Microsoft publishes no
-  symbols for them and no import library of MFC 4.x is available.
 - Import libraries in the long format (as written by MinGW's `dlltool`) are
   not read; Microsoft's tools write the short format.
 - Jump thunks (`j_...`) are renamed but not typed directly: Binary Ninja
   derives a thunk's type from the typed IAT slot during the reanalysis that
   follows the rename.
+- DLLs are looked up for at most 1,024 imported modules per run (in
+  alphabetical order; the report notes it). Map files still cover every
+  module. At most 256 map files are read from one directory of
+  *Extra ordinal maps* (in alphabetical order; the report warns about the
+  rest).
 - The Binary Ninja side is tested against a stand-in for the Binary Ninja
-  API. Its signatures, properties and enum values are checked against the
-  Binary Ninja 6.0 Python sources when those are installed.
+  API. Its signatures, properties and enum values, and the `aliases` settings
+  property, are checked against the Binary Ninja 6.0 Python sources when
+  those are installed.
+
+## Prior art
+
+Naming imports by ordinal is well-established work in other reverse
+engineering tools, and this plugin owes much to them. With sincere thanks to
+their authors:
+
+- [Binary Ninja](https://binary.ninja/) by Vector 35 names imports by
+  ordinal from its own type libraries wherever they know the ordinal; this
+  plugin only works on the placeholders that remain.
+- [IDA Pro](https://hex-rays.com/ida-pro) by Hex-Rays (commercial) names
+  imports by ordinal with its IDS files, which hold the names and ordinal
+  numbers of well-known DLL functions; Hex-Rays' idsutils build such files
+  from DLLs.
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National
+  Security Agency (Apache License 2.0) ships `.exports` files that give names
+  to the ordinals of the MFC DLLs, and its `CreateExportFileForDLL` script
+  writes such a file for any DLL.
+- [pefile](https://github.com/erocarrera/pefile) by Ero Carrera (MIT
+  license) has the `ordlookup` module with ordinal-to-name tables for
+  `ws2_32`, `wsock32` and `oleaut32`; pefile is also the independent
+  reference in this plugin's opt-in parser tests.
+- The formats are described by Microsoft's
+  [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+  specification and its reference for
+  [module-definition files](https://learn.microsoft.com/en-us/cpp/build/reference/module-definition-dot-def-files),
+  and the PDB and MSF formats by Microsoft's
+  [microsoft-pdb](https://github.com/microsoft/microsoft-pdb) repository
+  (MIT license) and the LLVM project's
+  [PDB file format documentation](https://llvm.org/docs/PDB/index.html)
+  (Apache License 2.0 with LLVM exception).
+
+Ordinal Resolver is a small, independent helper that covers only part of what
+these tools do. No code from these projects is used; this implementation
+follows the public PE/COFF, module-definition file and PDB format
+documentation. It bundles no ordinal data from these projects or from
+Microsoft. Ordinal Resolver is not affiliated with or endorsed by Vector 35,
+Hex-Rays, the National Security Agency, the authors of pefile, Microsoft or
+the LLVM project.
 
 ## Development
 
 ```sh
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/
+python -m coverage report
 ```
 
-The tests need Python 3.10 or newer and pytest. Tests that compare against
+The tests need Python 3.10 or newer and pytest; they replace Binary Ninja with
+a stand-in for its Python API (`tests/fake_binaryninja`). They use synthetic
+data only: PE images, import libraries and program databases built by the
+tests (`tests/pe_synth.py`, `tests/pdb_synth.py`), and a small ordinal map
+that the tests write (`tests/sample_maps.py`). Tests that compare against
 installed Windows DLLs, the Windows SDK, `pefile` or the Binary Ninja API
 sources are skipped when those are missing. The core package
-(`ordinal_resolver/core`) uses only the standard library and does not import
-`binaryninja`.
+(`ordinal_resolver/core`) uses only the standard library, does not import
+`binaryninja` and reads no files; `ordinal_resolver/map_files.py` reads and
+writes the map files. The coverage report fails below 90 % for the core.
+
+Opt-in tests, skipped by default:
+
+| Variable | Effect |
+| --- | --- |
+| `ORDINAL_RESOLVER_REAL_BINARIES=1` | Run the tests that read the host's own Windows files: DLLs and programs in `System32` and `SysWOW64` (under `SystemRoot`) and the Windows SDK import libraries (under `ProgramFiles(x86)`). |
+| `ORDINAL_RESOLVER_SLOW=1` | Together with the variable above, compare the export parser with `pefile` on every DLL in `System32` and `SysWOW64`. |
+| `BN_PYTHON_API=<dir>` | The `binaryninja` package directory of a Binary Ninja installation, for the test that checks the stand-in API against the real one. Without it the default install folders (under `LOCALAPPDATA` and `ProgramFiles`, or the macOS and Linux defaults) are tried. |
 
 ## License
 
-MIT License. Copyright (c) 2026 Kazuma Matsumoto. See `LICENSE`.
+MIT, see [LICENSE](LICENSE).

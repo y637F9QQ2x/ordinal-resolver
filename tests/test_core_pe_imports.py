@@ -12,7 +12,7 @@ from ordinal_resolver.core.errors import ParseError
 from ordinal_resolver.core.pe_imports import ImportThunk, parse_import_table
 from pe_synth import IMPORTS_RVA, Slot, build_importer, build_pe, rva_to_file_offset
 
-SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
+SYSTEM_ROOT = os.environ.get("SystemRoot", "")  # set on every Windows host; the opt-in tests skip without it
 
 
 def thunks(data, **kwargs):
@@ -173,6 +173,50 @@ def test_limits(monkeypatch):
                               "more than 1 delay-load descriptors; the rest are not read")
 
 
+def test_rejected_thunks_count_against_the_global_cap(monkeypatch):
+    # Every descriptor points at one shared table of reserved-bit entries: none of them becomes a thunk,
+    # yet each one read must use up the single budget shared by all descriptors.
+    slots = [Slot(f"{name}.dll", 0x3000 + 0x10 * index, index + 1) for index, name in enumerate("ABCD")]
+    built = build_importer(slots)
+    blob = bytearray(built.data)
+    shared = 0x7000
+    for index in range(32):
+        struct.pack_into("<I", blob, rva_to_file_offset(shared) + 4 * index, 0x80010017)
+    descriptors = rva_to_file_offset(built.offsets["import_descriptors"])
+    for index in range(len(slots)):
+        struct.pack_into("<I", blob, descriptors + 20 * index, shared)
+    monkeypatch.setattr(pe_imports, "MAX_THUNKS", 8)
+    calls = []
+    original = pe_imports._thunk_ordinal
+
+    def counting(value, size):
+        calls.append(value)
+        return original(value, size)
+
+    monkeypatch.setattr(pe_imports, "_thunk_ordinal", counting)
+    table = parse_import_table(bytes(blob))
+    assert len(calls) <= 8
+    assert "more than 8 imported functions; the rest are not read" in table.warnings
+    assert table.thunks == ()
+
+
+def test_the_walk_budget_is_shared_between_calls(monkeypatch):
+    class Space:
+        reads = 0
+
+        def read(self, rva, size, what):
+            Space.reads += 1
+            return struct.pack("<I", 0x80010017)
+
+    monkeypatch.setattr(pe_imports, "MAX_THUNKS", 16)
+    state = pe_imports._State(())
+    space = Space()
+    for _call in range(2):
+        pe_imports._walk(space, state, "X.dll", 0x1000, 0x2000, 4, False)
+    assert Space.reads <= 16
+    assert state.thunks == [] and state.entries == 16
+
+
 def test_warnings_are_capped(monkeypatch):
     monkeypatch.setattr(pe_imports, "MAX_WARNINGS", 1)
     built = build_importer([Slot("A.dll", 0x3000, 1), Slot("B.dll", 0x3004, 2), Slot("C.dll", 0x3008, 3)])
@@ -198,10 +242,18 @@ def test_fuzzed_images_raise_only_parse_errors():
                             Slot("OLEAUT32.dll", 0x3200, 6, delayed=True)], pe32_plus=True)
     generator = random.Random(1234)
     interesting = [0, 1, 0x7F, 0x80, 0xFF]
+    inflated = [0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000, 0x80010017, 0xFFFFFFFF]
     imports = rva_to_file_offset(IMPORTS_RVA)
-    for _round in range(600):
+    directories = built.offsets["data_directories"]
+    for _round in range(2000):
         blob = bytearray(built.data)
         for _flip in range(generator.randint(1, 8)):
+            if generator.random() < 0.25:
+                # Inflated fields: directory RVAs and sizes, NumberOfRvaAndSizes, descriptor and thunk words.
+                offset = generator.choice([directories - 4, directories + 8, directories + 12, directories + 8 * 13,
+                                           imports + 4 * generator.randrange(0x80)])
+                struct.pack_into("<I", blob, offset, generator.choice(inflated + [generator.getrandbits(32)]))
+                continue
             # Bias the damage towards the headers and the import data, where it matters.
             region = generator.choice([(0, 0x200), (imports, imports + 0x200), (0, len(blob))])
             blob[generator.randrange(*region)] = generator.choice(interesting + [generator.randrange(256)])

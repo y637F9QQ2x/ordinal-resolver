@@ -8,7 +8,7 @@ with a ``name`` attribute.  Maps can be an :class:`OrdinalMap`, a flat
 dict, or a list of those (earlier maps win).
 
 Besides renames, a plan explains every placeholder it cannot resolve and,
-when given a map of build-stable names (``verify``), lists the imports by
+when given a map of trusted names (``verify``), lists the imports by
 ordinal whose *existing* name disagrees with that map.
 """
 
@@ -51,7 +51,7 @@ FOLDED_REPORT = "report"  #: leave the placeholder and list the candidates
 FOLDED_FIRST = "first"  #: rename after the first candidate and note the others
 FOLDED_MODES = (FOLDED_REPORT, FOLDED_FIRST)
 
-NOTE_MISMATCH = "replaces a name that disagrees with the bundled map"
+NOTE_MISMATCH = "replaces a name that disagrees with the ordinal maps"
 
 
 @dataclass(frozen=True)
@@ -103,7 +103,7 @@ class Unresolved:
 
 @dataclass(frozen=True)
 class Mismatch:
-    """An import by ordinal whose current name differs from the build-stable map's name."""
+    """An import by ordinal whose current name differs from the name in the trusted (``verify``) map."""
 
     name: str
     module: str
@@ -223,8 +223,9 @@ def build_plan(ordinal_symbols: Iterable[Any], ordinal_maps: Any, *, verify: Opt
                rename_mismatched: bool = False, folded: str = FOLDED_REPORT) -> RenamePlan:
     """Plan renames and explain every placeholder that stays unresolved.
 
-    ``verify`` is a map of build-stable names (the bundled maps); imports by
-    ordinal whose current, non-placeholder name differs from it are listed as
+    ``verify`` is a map of trusted names (for example from import libraries,
+    whose ordinals are fixed when the DLL is built); imports by ordinal whose
+    current, non-placeholder name differs from it are listed as
     :class:`Mismatch` and, with ``rename_mismatched``, renamed as well.
     ``folded`` decides what happens to an ordinal that only has candidates.
     """
