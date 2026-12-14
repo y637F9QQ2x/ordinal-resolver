@@ -305,12 +305,26 @@ folder. It writes only the map files you save with the export command.
 ## Prior art
 
 Naming imports by ordinal is well-established work in other reverse
-engineering tools, and this plugin owes much to them. With sincere thanks to
-their authors:
+engineering tools and in Binary Ninja community plugins. With sincere thanks
+to their authors:
 
 - [Binary Ninja](https://binary.ninja/) by Vector 35 names imports by
-  ordinal from its own type libraries wherever they know the ordinal; this
-  plugin only works on the placeholders that remain.
+  ordinal from its own type libraries wherever they know the ordinal (the
+  `ordinals` metadata of a type library, which its PE loader reads). This
+  plugin works on the placeholders that remain.
+- [Dependency analyzer](https://github.com/shizmob/binja-depanalyzer) by Shiz
+  (MIT license), listed in the Binary Ninja community plugin catalog,
+  resolves imported symbol names, including imports by ordinal, from
+  Microsoft module-definition (`.def`) files, IDA's IDT files and any file
+  Binary Ninja can load, such as a database with renamed functions. It finds
+  these files by module name in its search paths and can also carry function
+  and data types over from a Binary Ninja database. The project is now hosted
+  on [Codeberg](https://codeberg.org/shiz/binja-depanalyzer).
+- [peutils](https://github.com/404d/peutils) by 404'd (MIT license), listed
+  in the Binary Ninja community plugin catalog, resolves ordinal imports from
+  the exports of a DLL that is open in another Binary Ninja view or database,
+  using the names given to those exports there, and transfers the types of
+  the exported functions to the imports.
 - [IDA Pro](https://hex-rays.com/ida-pro) by Hex-Rays (commercial) names
   imports by ordinal with its IDS files, which hold the names and ordinal
   numbers of well-known DLL functions; Hex-Rays' idsutils build such files
@@ -334,12 +348,20 @@ their authors:
   (Apache License 2.0 with LLVM exception).
 
 Ordinal Resolver is a small, independent helper that covers only part of what
-these tools do. No code from these projects is used; this implementation
-follows the public PE/COFF, module-definition file and PDB format
-documentation. It bundles no ordinal data from these projects or from
-Microsoft. Ordinal Resolver is not affiliated with or endorsed by Vector 35,
-Hex-Rays, the National Security Agency, the authors of pefile, Microsoft or
-the LLVM project.
+these tools do. Within that scope it reads ordinal names from COFF import
+libraries (`.lib`), module-definition (`.def`) files, DLLs (whose export
+tables it parses itself) and a JSON map format of its own. It exports such a
+map from a DLL, an import library or a `.def` file; for a DLL it can name the
+ordinal-only exports from the DLL's PDB, which it uses only when the PDB's
+GUID and age match the DLL. By default it tags each import that stays
+unresolved, so the leftovers form a work list in the Tags pane.
+
+No code from these projects is used; this implementation follows the public
+PE/COFF, module-definition file and PDB format documentation. It bundles no
+ordinal data from these projects or from Microsoft. Ordinal Resolver is not
+affiliated with or endorsed by Vector 35, Hex-Rays, the National Security
+Agency, Microsoft, the LLVM project, or the authors of Dependency analyzer,
+peutils or pefile.
 
 ## Development
 

@@ -26,8 +26,14 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 
 def read_limited(path: PathLike, limit: int = MAX_FILE_BYTES) -> bytes:
-    """Read at most ``limit`` bytes of a file; ParseError when it is larger.  OSError propagates."""
+    """Read at most ``limit`` bytes of a file; ParseError when it is larger.  OSError propagates.
+
+    A file whose size already exceeds ``limit`` is rejected before anything is
+    read; the bounded read still catches one that grows in the meantime.
+    """
     with open(path, "rb") as handle:
+        if os.fstat(handle.fileno()).st_size > limit:
+            raise ParseError(f"{os.fspath(path)} is larger than {limit} bytes")
         data = handle.read(limit + 1)
     if len(data) > limit:
         raise ParseError(f"{os.fspath(path)} is larger than {limit} bytes")

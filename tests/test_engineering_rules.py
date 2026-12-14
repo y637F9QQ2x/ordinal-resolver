@@ -198,7 +198,9 @@ def test_the_readme_credits_the_prior_art():
                    "github.com/NationalSecurityAgency/ghidra", "National Security Agency", "Apache License 2.0",
                    "CreateExportFileForDLL", "IDA Pro", "Hex-Rays", "IDS files", "Vector 35",
                    "github.com/microsoft/microsoft-pdb", "llvm.org/docs/PDB", "pe-format",
-                   "module-definition-dot-def-files"):
+                   "module-definition-dot-def-files", "Dependency analyzer",
+                   "github.com/shizmob/binja-depanalyzer", "Shiz", "codeberg.org/shiz/binja-depanalyzer",
+                   "peutils", "github.com/404d/peutils", "404'd"):
         assert credit in prior_art, credit
     assert "No code from these projects is used; this implementation follows the public" in prior_art
     assert "not affiliated with or endorsed by" in prior_art and "With sincere thanks" in prior_art

@@ -4,21 +4,26 @@
 * :class:`Msf` / :func:`read_pdb` -- an MSF 7.00 program database: GUID, age
   and the ``S_PUB32`` public symbols translated to RVAs (including OMAP
   translation for images optimised after linking).
+* :func:`read_pdb_identity` -- only the GUID and ages, from the stream headers.
 * :func:`name_ordinal_only_exports` -- for each export without a name, the
   public symbol(s) at its address.  One symbol names the export; several
   (identical-code folding) become *candidates*.
 
 Every read is bounds-checked; malformed input raises
-:class:`~ordinal_resolver.core.errors.ParseError` only.
+:class:`~ordinal_resolver.core.errors.ParseError` only.  Only the symbol-record
+and OMAP streams are read whole; headers are read as ranges of their streams,
+and the number of public symbols and OMAP entries is capped.
 """
 
 from __future__ import annotations
 
+import array
 import bisect
 import struct
+import sys
 import uuid
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .byte_reader import ByteReader, BytesLike
 from .errors import ParseError
@@ -29,7 +34,9 @@ from .pe_exports import ExportDirectory, _AddressSpace, parse_pe_headers
 
 __all__ = [
     "CodeView",
+    "MAX_OMAP_ENTRIES",
     "MAX_PDB_BYTES",
+    "MAX_PUBLICS",
     "MSF7_MAGIC",
     "Msf",
     "PdbInfo",
@@ -40,6 +47,7 @@ __all__ = [
     "pdb_matches",
     "read_codeview",
     "read_pdb",
+    "read_pdb_identity",
     "read_pdb_publics",
     "table_with_pdb",
 ]
@@ -49,6 +57,10 @@ S_PUB32 = 0x110E
 MAX_STREAMS = 1 << 20
 #: Largest program database read (the biggest public PDBs of system DLLs are far smaller).
 MAX_PDB_BYTES = 1 << 30
+#: Most public symbols read from one program database.
+MAX_PUBLICS = 1 << 21
+#: Most OMAP (address map) entries read from one program database.
+MAX_OMAP_ENTRIES = 1 << 24
 _DEBUG_TYPE_CODEVIEW = 2
 _DEBUG_ENTRY_SIZE = 28
 _MAX_DEBUG_ENTRIES = 64
@@ -56,6 +68,15 @@ _MAX_PUBLIC_NAME = 8192
 #: Longest PDB path read from a CodeView record (a longer, unterminated name is cut).
 _MAX_PDB_NAME = 4096
 _BLOCK_SIZES = (512, 1024, 2048, 4096, 8192, 16384, 32768)
+_INFO_HEADER_SIZE = 28
+_DBI_HEADER_SIZE = 64
+#: The part of the DBI optional debug header that is used: its first 11 stream indexes.
+_DEBUG_HEADER_SIZE = 22
+_SECTION_HEADER_SIZE = 40
+#: Section headers that a public symbol's 16-bit segment number can reach.
+_MAX_SECTION_BYTES = 0xFFFF * _SECTION_HEADER_SIZE
+#: Symbol records read between two calls of ``should_stop``.
+_STOP_INTERVAL = 1 << 16
 
 
 def _guarded(function):  # type: ignore[no-untyped-def]
@@ -70,6 +91,18 @@ def _guarded(function):  # type: ignore[no-untyped-def]
     wrapper.__name__ = function.__name__
     wrapper.__doc__ = function.__doc__
     return wrapper
+
+
+def _u32_array(raw: BytesLike) -> Sequence[int]:
+    """The little-endian u32 values of ``raw`` as a compact array (4 bytes each, not one int object each)."""
+    count = len(raw) // 4
+    table = array.array("I")
+    if table.itemsize != 4:  # pragma: no cover - a C int has 32 bits on every platform Binary Ninja supports
+        return struct.unpack(f"<{count}I", bytes(raw[: 4 * count]))
+    table.frombytes(memoryview(raw)[: 4 * count])
+    if sys.byteorder == "big":  # pragma: no cover - Binary Ninja runs on little-endian hosts
+        table.byteswap()
+    return table
 
 
 @dataclass(frozen=True)
@@ -117,7 +150,12 @@ def read_codeview(data: Union[BytesLike, ByteReader]) -> Optional[CodeView]:
 
 
 class Msf:
-    """Minimal MSF 7.00 container reader."""
+    """Minimal MSF 7.00 container reader.
+
+    The stream directory is read when the container is opened; the block list
+    of a stream stays in it and is decoded only when that stream, or a range
+    of it (:meth:`read_range`), is read.
+    """
 
     def __init__(self, data: BytesLike) -> None:
         self.reader = ByteReader(data)
@@ -129,23 +167,26 @@ class Msf:
             raise ParseError(f"bad MSF block size {self.block_size}")
         directory_blocks = -(-directory_bytes // self.block_size)
         map_raw = self.reader.read(block_map * self.block_size, 4 * directory_blocks, "MSF block map")
-        blocks = struct.unpack(f"<{directory_blocks}I", map_raw)
-        directory = ByteReader(self._gather(blocks, directory_bytes))
-        stream_count = directory.u32(0, "MSF stream directory")
+        # Distinct in-file blocks: a directory larger than the file cannot be gathered.
+        self._directory = ByteReader(self._gather(_u32_array(map_raw), directory_bytes))
+        stream_count = self._directory.u32(0, "MSF stream directory")
         if stream_count > MAX_STREAMS:
             raise ParseError("too many MSF streams")
-        sizes = struct.unpack(f"<{stream_count}I", directory.read(4, 4 * stream_count, "stream sizes"))
-        self.streams: List[Tuple[int, Tuple[int, ...]]] = []
+        self._sizes = _u32_array(self._directory.read(4, 4 * stream_count, "stream sizes"))
+        #: Where each stream's block list starts in the directory.
+        self._lists = array.array("Q")
+        file_size = len(self.reader)
         position = 4 + 4 * stream_count
-        for size in sizes:
+        for size in self._sizes:
             if size == 0xFFFFFFFF:
                 size = 0
-            count = -(-size // self.block_size)
-            stream_blocks = struct.unpack(f"<{count}I", directory.read(position, 4 * count, "stream blocks"))
-            position += 4 * count
-            self.streams.append((size, stream_blocks))
+            if size > file_size:
+                raise ParseError(f"MSF stream of {size} bytes in a {file_size}-byte file")
+            self._lists.append(position)
+            position += 4 * -(-size // self.block_size)
+        self._directory.require(0, position, "stream blocks")
 
-    def _gather(self, blocks: Tuple[int, ...], size: int) -> bytes:
+    def _gather(self, blocks: Sequence[int], size: int) -> bytes:
         # A block may appear only once per stream: repeats would let a tiny file expand without
         # limit, while distinct in-file blocks keep every stream no larger than the input.
         seen = set()
@@ -160,11 +201,34 @@ class Msf:
         del out[size:]
         return bytes(out)
 
-    def stream(self, index: int) -> bytes:
-        if index >= len(self.streams):
+    def stream_size(self, index: int) -> int:
+        """Size of stream ``index`` in bytes (0 for a nil stream)."""
+        if not 0 <= index < len(self._lists):
             raise ParseError(f"MSF stream {index} missing")
-        size, blocks = self.streams[index]
-        return self._gather(blocks, size)
+        size = self._sizes[index]
+        return 0 if size == 0xFFFFFFFF else size
+
+    def _block_list(self, index: int, first: int, count: int) -> Sequence[int]:
+        start = self._lists[index] + 4 * first
+        return _u32_array(self._directory.read(start, 4 * count, "stream blocks"))
+
+    def stream(self, index: int) -> bytes:
+        size = self.stream_size(index)
+        return self._gather(self._block_list(index, 0, -(-size // self.block_size)), size)
+
+    def read_range(self, index: int, offset: int, size: int, what: str = "MSF stream data") -> bytes:
+        """``size`` bytes at ``offset`` of stream ``index``, gathered from the blocks that hold them only."""
+        available = self.stream_size(index)
+        if offset < 0 or size < 0 or offset + size > available:
+            raise ParseError(f"truncated {what}: {size} byte(s) at offset {offset} needed, "
+                             f"MSF stream {index} has {available}")
+        if not size:
+            return b""
+        first = offset // self.block_size
+        count = (offset + size - 1) // self.block_size - first + 1
+        data = self._gather(self._block_list(index, first, count), count * self.block_size)
+        start = offset - first * self.block_size
+        return data[start:start + size]
 
 
 @dataclass(frozen=True)
@@ -186,32 +250,87 @@ def _section_vas(raw: bytes) -> List[int]:
     return [struct.unpack_from("<I", raw, offset + 12)[0] for offset in range(0, len(raw) - len(raw) % 40, 40)]
 
 
-@_guarded
-def read_pdb(data: BytesLike) -> PdbInfo:
-    """GUID, ages and public symbols of an MSF 7.00 program database."""
-    msf = Msf(data)
-    info = ByteReader(msf.stream(1))
-    info_age = info.u32(8, "PDB info stream")
-    guid = uuid.UUID(bytes_le=info.read(12, 16, "PDB info stream"))
-    dbi = ByteReader(msf.stream(3))
-    dbi_age = dbi.u32(8, "DBI header")
-    symrec_index = dbi.u16(20, "DBI header")
+def _section_stream_vas(msf: Msf, index: int) -> List[int]:
+    """Virtual addresses of the section headers in stream ``index`` that a 16-bit segment number can reach."""
+    size = min(msf.stream_size(index), _MAX_SECTION_BYTES)
+    return _section_vas(msf.read_range(index, 0, size - size % _SECTION_HEADER_SIZE, "section headers"))
+
+
+@dataclass(frozen=True)
+class _Headers:
+    guid: uuid.UUID
+    dbi_age: int
+    info_age: int
+    symbol_records: int  #: stream index of the symbol records
+    omap_from_source: int  #: stream index of the OMAP table, 0xFFFF for none
+    section_headers: int
+    original_section_headers: int
+
+
+def _read_headers(msf: Msf) -> _Headers:
+    """The PDB info stream and DBI headers, read as ranges of their streams (never whole streams)."""
+    info = msf.read_range(1, 0, _INFO_HEADER_SIZE, "PDB info stream")
+    info_age = struct.unpack_from("<I", info, 8)[0]
+    guid = uuid.UUID(bytes_le=info[12:28])
+    dbi = msf.read_range(3, 0, _DBI_HEADER_SIZE, "DBI header")
+    dbi_age = struct.unpack_from("<I", dbi, 8)[0]
+    symrec_index = struct.unpack_from("<H", dbi, 20)[0]
     (mod_size, contrib_size, map_size, source_size, server_size, _mfc, dbg_size,
-     ec_size) = struct.unpack("<iiiiiIii", dbi.read(24, 32, "DBI header"))
-    dbg_offset = 64 + mod_size + contrib_size + map_size + source_size + server_size + ec_size
-    dbg = dbi.read(dbg_offset, dbg_size, "DBI optional debug header")
-    slots = list(struct.unpack(f"<{len(dbg) // 2}H", dbg[: len(dbg) - len(dbg) % 2]))
+     ec_size) = struct.unpack_from("<iiiiiIii", dbi, 24)
+    if dbg_size < 0:
+        raise ParseError(f"negative DBI optional debug header size {dbg_size}")
+    dbg_offset = _DBI_HEADER_SIZE + mod_size + contrib_size + map_size + source_size + server_size + ec_size
+    available = msf.stream_size(3)
+    if dbg_offset < 0 or dbg_offset + dbg_size > available:
+        raise ParseError(f"truncated DBI optional debug header: {dbg_size} byte(s) at offset {dbg_offset} needed, "
+                         f"the DBI stream has {available}")
+    # Only the first 11 stream indexes are used, however large the header claims to be.
+    dbg = msf.read_range(3, dbg_offset, min(dbg_size, _DEBUG_HEADER_SIZE), "DBI optional debug header")
+    slots = list(struct.unpack_from(f"<{len(dbg) // 2}H", dbg))
     slots += [0xFFFF] * (11 - len(slots))
-    omap_from_src, section_hdr, section_hdr_orig = slots[4], slots[5], slots[10]
-    omap: Optional[Tuple[List[int], List[int]]] = None
-    if omap_from_src != 0xFFFF:
-        raw = msf.stream(omap_from_src)
-        trimmed = raw[: len(raw) - len(raw) % 8]
-        pairs = struct.unpack(f"<{len(trimmed) // 4}I", trimmed)
-        omap = (list(pairs[0::2]), list(pairs[1::2]))
-        sections = _section_vas(msf.stream(section_hdr_orig if section_hdr_orig != 0xFFFF else section_hdr))
+    return _Headers(guid, dbi_age, info_age, symrec_index, slots[4], slots[5], slots[10])
+
+
+@_guarded
+def read_pdb_identity(data: BytesLike) -> Tuple[uuid.UUID, int, int]:
+    """(GUID, DBI age, info-stream age) of a program database, from the stream headers only."""
+    headers = _read_headers(Msf(data))
+    return headers.guid, headers.dbi_age, headers.info_age
+
+
+def _check_stop(should_stop: Optional[Callable[[], bool]]) -> None:
+    if should_stop is not None and should_stop():
+        raise ParseError("cancelled")
+
+
+def _read_omap(msf: Msf, index: int) -> Tuple[Sequence[int], Sequence[int]]:
+    """(source RVAs, target RVAs) of the OMAP table in stream ``index``, as compact arrays."""
+    entries = msf.stream_size(index) // 8
+    if entries > MAX_OMAP_ENTRIES:
+        raise ParseError(f"OMAP table with {entries} entries (at most {MAX_OMAP_ENTRIES} are read)")
+    raw = msf.stream(index)
+    table = _u32_array(memoryview(raw)[: 8 * entries])
+    del raw
+    return table[0::2], table[1::2]
+
+
+@_guarded
+def read_pdb(data: BytesLike, *, should_stop: Optional[Callable[[], bool]] = None) -> PdbInfo:
+    """GUID, ages and public symbols of an MSF 7.00 program database.
+
+    ``should_stop`` is called before the symbol records are read and every
+    65,536 records; when it returns True the read ends with
+    ``ParseError("cancelled")``.
+    """
+    msf = Msf(data)
+    headers = _read_headers(msf)
+    omap: Optional[Tuple[Sequence[int], Sequence[int]]] = None
+    if headers.omap_from_source != 0xFFFF:
+        omap = _read_omap(msf, headers.omap_from_source)
+        original = headers.original_section_headers
+        sections = _section_stream_vas(msf, original if original != 0xFFFF else headers.section_headers)
     else:
-        sections = _section_vas(msf.stream(section_hdr))
+        sections = _section_stream_vas(msf, headers.section_headers)
 
     def translate(rva: int) -> Optional[int]:
         if omap is None:
@@ -222,23 +341,33 @@ def read_pdb(data: BytesLike) -> PdbInfo:
             return None
         return targets[index] + (rva - sources[index])
 
-    records = msf.stream(symrec_index)
+    _check_stop(should_stop)
+    records = msf.stream(headers.symbol_records)
     reader = ByteReader(records)
     publics: List[PublicSymbol] = []
     position = 0
+    seen = 0
     while position + 4 <= len(records):
+        seen += 1
+        if seen % _STOP_INTERVAL == 0:
+            _check_stop(should_stop)
         length, kind = struct.unpack_from("<HH", records, position)
-        if length < 2:
+        end = position + 2 + length
+        if length < 2 or end > len(records):
             break
-        if kind == S_PUB32:
-            flags, offset, segment = struct.unpack("<IIH", reader.read(position + 4, 10, "S_PUB32"))
-            name = reader.cstring(position + 14, _MAX_PUBLIC_NAME, "public name").decode("utf-8", "replace")
+        # S_PUB32: flags, offset and segment (10 bytes), then the name and its NUL, all inside this record.
+        room = end - (position + 14) - 1
+        if kind == S_PUB32 and room >= 0:
+            flags, offset, segment = struct.unpack_from("<IIH", records, position + 4)
+            name = reader.cstring(position + 14, min(_MAX_PUBLIC_NAME, room), "public name").decode("utf-8", "replace")
             if 1 <= segment <= len(sections):
                 rva = translate(sections[segment - 1] + offset)
                 if rva is not None:
+                    if len(publics) >= MAX_PUBLICS:
+                        raise ParseError(f"too many public symbols (at most {MAX_PUBLICS} are read)")
                     publics.append(PublicSymbol(name, rva, bool(flags & 0x3)))
-        position += 2 + length
-    return PdbInfo(guid, dbi_age, info_age, tuple(publics))
+        position = end
+    return PdbInfo(guid=headers.guid, age=headers.dbi_age, info_age=headers.info_age, publics=tuple(publics))
 
 
 def read_pdb_publics(data: BytesLike) -> Tuple[uuid.UUID, List[PublicSymbol]]:

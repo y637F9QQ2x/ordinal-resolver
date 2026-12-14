@@ -662,6 +662,44 @@ def test_a_rebased_view_maps_the_import_table_at_its_own_base():
     assert len(adapter.resolve_view(bv, options()).plan.mismatches) == 1
 
 
+def test_the_raw_parent_is_measured_by_its_length_property():
+    # Binary Ninja's BinaryView has a length property and no __len__: len() of the Raw parent raised TypeError,
+    # so the import tables were never read and names were never checked on a real view.
+    assert not hasattr(bn.BinaryView, "__len__")
+    bv = by_ordinal_view("WSAStartupFromOtherBuild", 115)
+    with pytest.raises(TypeError):
+        len(bv.parent_view)
+    assert adapter.import_slots(bv)[IAT].ordinal == 115
+    assert [m.expected for m in adapter.resolve_view(bv, options()).plan.mismatches] == ["WSAStartup"]
+
+
+class RawFile:
+    """A Raw parent view reduced to ``start``, ``read`` and the given ``length``/``end`` (and no ``__len__``)."""
+
+    def __init__(self, raw, **bounds):
+        self._raw = raw
+        self.start = raw.start
+        self.__dict__.update(bounds)
+
+    def read(self, address, length):
+        return self._raw.read(address, length)
+
+
+def test_the_raw_parent_length_falls_back_to_its_end(monkeypatch):
+    bv = by_ordinal_view("WSAStartupFromOtherBuild", 115)
+    raw = bv.parent_view
+    for bounds in ({"length": raw.length}, {"end": raw.end}, {"length": None, "end": raw.end},
+                   {"length": True, "end": raw.end}, {"length": "0x2000", "end": raw.end}):
+        monkeypatch.setattr(bv, "_parent", RawFile(raw, **bounds))
+        assert adapter.import_slots(bv)[IAT].ordinal == 115, bounds
+    bn.LOG.clear()
+    for bounds in ({}, {"length": None}, {"end": None}, {"end": True}, {"length": None, "end": "end"},
+                   {"start": None, "length": raw.length}, {"start": True, "end": raw.end}):
+        monkeypatch.setattr(bv, "_parent", RawFile(raw, **bounds))
+        assert adapter.import_slots(bv) is None, bounds
+    assert any("import tables not read" in t for _l, t, _g in bn.LOG)
+
+
 def test_views_without_a_usable_file_fall_back_to_the_view_bytes(monkeypatch):
     bare = bn.BinaryView(b"\0" * 0x8000, start=BASE)  # no Raw parent
     bare.add_auto_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, IAT, "WSAStartupFromOtherBuild",
@@ -855,6 +893,39 @@ def test_find_matching_pdb(tmp_path):
     plain.write_bytes(build_pe([named(1, "x")]).data)
     assert adapter.find_matching_pdb(str(plain)) == (None, None)
     assert adapter.find_matching_pdb(str(tmp_path / "missing.dll")) == (None, None)
+
+
+def _no_publics(*args, **kwargs):
+    raise AssertionError("the public symbols of a PDB were parsed")
+
+
+def test_finding_the_pdb_reads_only_its_headers(tmp_path, monkeypatch):
+    # Looking for the PDB next to a DLL runs without a prompt: it must not parse every public symbol.
+    dll, pdb = vendor(tmp_path)
+    (tmp_path / "vendor.pdb").write_bytes(pdb)
+    monkeypatch.setattr(adapter, "read_pdb", _no_publics)
+    codeview, found = adapter.find_matching_pdb(dll)
+    assert codeview.pdb_basename == "vendor.pdb" and found == str(tmp_path / "vendor.pdb")
+    assert adapter.dll_pdb_status(dll) == (2, codeview, found)
+
+
+def test_export_checks_the_pdb_identity_before_its_publics(tmp_path, monkeypatch):
+    dll, _pdb = vendor(tmp_path, age=2)
+    (tmp_path / "vendor.pdb").write_bytes(build_pdb([public("x", 1, 0)]))
+    monkeypatch.setattr(adapter, "read_pdb", _no_publics)
+    with pytest.raises(ParseError, match=r"vendor.pdb does not belong to vendor.dll \(GUID/age"):
+        adapter.export_map(dll, str(tmp_path / "out.json"), pdb_path=str(tmp_path / "vendor.pdb"))
+
+
+def test_exporting_with_a_pdb_can_be_stopped(tmp_path):
+    dll, pdb = vendor(tmp_path)
+    (tmp_path / "vendor.pdb").write_bytes(pdb)
+    out = tmp_path / "out.json"
+    with pytest.raises(ParseError, match="cancelled"):
+        adapter.export_map(dll, str(out), pdb_path=str(tmp_path / "vendor.pdb"), should_stop=lambda: True)
+    assert not out.exists()
+    summary = adapter.export_map(dll, str(out), pdb_path=str(tmp_path / "vendor.pdb"), should_stop=lambda: False)
+    assert summary.entries == 3 and out.is_file()
 
 
 def test_dll_pdb_status(tmp_path):

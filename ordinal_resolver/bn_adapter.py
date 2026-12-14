@@ -32,7 +32,16 @@ from .core.ordinal_map import (
     ordinal_forwarders,
     table_from_export_directory,
 )
-from .core.pdb import MAX_PDB_BYTES, CodeView, pdb_matches, read_codeview, read_pdb, table_with_pdb
+from .core.pdb import (
+    MAX_PDB_BYTES,
+    CodeView,
+    PdbInfo,
+    pdb_matches,
+    read_codeview,
+    read_pdb,
+    read_pdb_identity,
+    table_with_pdb,
+)
 from .core.pe_exports import ExportDirectory, Forwarder, parse_export_directory
 from .core.pe_imports import ImportThunk, parse_import_table
 from .core.planner import FOLDED_REPORT, ImportSymbol, RenameAction, RenamePlan, build_plan, modules_of
@@ -377,8 +386,13 @@ def import_slots(bv: Any) -> Optional[Dict[int, ImportThunk]]:
     if parent is None:
         return None
     try:
-        length = len(parent)
         start = getattr(parent, "start", 0)
+        # BinaryView has a ``length`` property but no ``__len__``.
+        length = getattr(parent, "length", None)
+        if isinstance(length, bool) or not isinstance(length, int):
+            end = getattr(parent, "end", None)
+            usable = all(isinstance(value, int) and not isinstance(value, bool) for value in (start, end))
+            length = end - start if usable else 0
         if not isinstance(start, int) or not 0 < length <= MAX_IMAGE_BYTES:
             log("debug", f"import tables not read: the file is {length} bytes")
             return None
@@ -1757,8 +1771,18 @@ class ExportSummary:
     unnamed: int = 0  #: ordinal-only exports that stayed without a name
 
 
+def _pdb_identity(data: bytes) -> PdbInfo:
+    """GUID and ages of a program database (from its stream headers only; no public symbols)."""
+    guid, age, info_age = read_pdb_identity(data)
+    return PdbInfo(guid, age, info_age, ())
+
+
 def find_matching_pdb(dll_path: str) -> Tuple[Optional[CodeView], Optional[str]]:
-    """(CodeView record of the DLL, path of a matching PDB next to it or None)."""
+    """(CodeView record of the DLL, path of a matching PDB next to it or None).
+
+    Only the GUID and ages of a candidate PDB are read here; its public
+    symbols are parsed once, by :func:`export_map`.
+    """
     try:
         data = read_limited(dll_path, MAX_DLL_BYTES)
         codeview = read_codeview(data)
@@ -1777,7 +1801,7 @@ def find_matching_pdb(dll_path: str) -> Tuple[Optional[CodeView], Optional[str]]
         if os.path.dirname(os.path.abspath(candidate)) != directory or not os.path.isfile(candidate):
             continue
         try:
-            if pdb_matches(codeview, read_pdb(read_limited(candidate, MAX_PDB_BYTES))):
+            if pdb_matches(codeview, _pdb_identity(read_limited(candidate, MAX_PDB_BYTES))):
                 return codeview, candidate
         except (OSError, ParseError):
             continue
@@ -1806,8 +1830,14 @@ def dll_pdb_status(dll_path: str) -> Tuple[int, Optional[CodeView], Optional[str
     return unnamed, codeview, pdb
 
 
-def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = None) -> ExportSummary:
-    """Write the ordinals of a DLL (optionally named further by its PDB), import library or .def as a map file."""
+def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = None,
+               should_stop: Optional[Callable[[], bool]] = None) -> ExportSummary:
+    """Write the ordinals of a DLL (optionally named further by its PDB), import library or .def as a map file.
+
+    The PDB's GUID and age are checked before its public symbols are parsed;
+    ``should_stop`` is polled while they are, and a stop raises
+    ``ParseError("cancelled")`` before anything is written.
+    """
     data = read_limited(source_path, MAX_DLL_BYTES)
     base = os.path.basename(source_path)
     pdb_used = ""
@@ -1817,12 +1847,15 @@ def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = Non
         table = table_from_export_directory(directory, base, source=f"named exports of {base}")
         if pdb_path:
             codeview = read_codeview(data)
-            pdb = read_pdb(read_limited(pdb_path, MAX_PDB_BYTES))
             if codeview is None:
                 raise ParseError(f"{base} has no CodeView record, so no PDB can be matched to it")
-            if not pdb_matches(codeview, pdb):
-                raise ParseError(f"{os.path.basename(pdb_path)} does not belong to {base} "
-                                 f"(GUID/age {pdb.guid.hex.upper()}{pdb.age:X}, expected {codeview.signature})")
+            pdb_data = read_limited(pdb_path, MAX_PDB_BYTES)
+            identity = _pdb_identity(pdb_data)
+            if not pdb_matches(codeview, identity):
+                raise ParseError(f"{os.path.basename(pdb_path)} does not belong to {base} (GUID/age "
+                                 f"{identity.guid.hex.upper()}{identity.age:X}, expected {codeview.signature})")
+            pdb = read_pdb(pdb_data, should_stop=should_stop)
+            del pdb_data
             table = table_with_pdb(table, directory, pdb, f"exports of {base} named with {os.path.basename(pdb_path)}")
             pdb_used = pdb_path
         named = {ordinal for ordinal, _name in table.ordinals} | {ordinal for ordinal, _names in table.candidates}

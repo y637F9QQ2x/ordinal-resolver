@@ -2,6 +2,7 @@
 
 import random
 import struct
+import time
 import tracemalloc
 import uuid
 
@@ -11,6 +12,7 @@ from ordinal_resolver.core import pdb as pdb_module
 from ordinal_resolver.core.errors import ParseError
 from ordinal_resolver.core.ordinal_map import table_from_export_directory
 from ordinal_resolver.core.pdb import (
+    S_PUB32,
     CodeView,
     Msf,
     PdbInfo,
@@ -20,11 +22,12 @@ from ordinal_resolver.core.pdb import (
     pdb_matches,
     read_codeview,
     read_pdb,
+    read_pdb_identity,
     read_pdb_publics,
     table_with_pdb,
 )
 from ordinal_resolver.core.pe_exports import parse_export_directory
-from pdb_synth import GUID, build_msf, build_pdb, public
+from pdb_synth import GUID, MSF7_MAGIC, build_msf, build_pdb, public, section_headers
 from pe_synth import TEXT_RVA, Export, build_pe, named
 
 OTHER_GUID = uuid.UUID("00000000-1111-2222-3333-444444444444")
@@ -201,7 +204,10 @@ def test_fuzzed_codeview_and_pdb_raise_only_parse_errors():
         read_codeview: [debug_entry + 16, debug_entry + 24],
         read_pdb: [40, 44, 52, block_map * block_size, directory, directory + 4, directory + 8, directory + 16],
     }
-    for seed, reader in ((image, read_codeview), (database, read_pdb)):
+    # The identity reader also gets the DBI header's substream sizes (the debug header's offset and size).
+    dbi = Msf(database)._block_list(3, 0, 1)[0] * block_size
+    fields[read_pdb_identity] = fields[read_pdb] + [dbi + offset for offset in range(24, 56, 4)]
+    for seed, reader in ((image, read_codeview), (database, read_pdb), (database, read_pdb_identity)):
         for _ in range(2000):
             data = bytearray(seed)
             for _ in range(rng.randint(1, 6)):
@@ -302,3 +308,244 @@ def test_fuzzed_pdb_publics_raise_only_parse_errors():
             read_pdb_publics(bytes(data))
         except ParseError:
             pass
+
+
+# ------------------------------------------------------------------ hostile program databases: bounded work
+
+BIG = 4 * 1024 * 1024
+END = struct.pack("<HH", 2, 0x0006)
+
+
+def _info(age=1, guid=GUID):
+    return struct.pack("<III", 20000404, 0, age) + guid.bytes_le
+
+
+def _slots(section_headers_stream=4, omap=0xFFFF, original=0xFFFF):
+    slots = [0xFFFF] * 11
+    slots[4], slots[5], slots[10] = omap, section_headers_stream, original
+    return slots
+
+
+def _dbi(slots, debug_header_size=None, age=1, symbol_records=5):
+    debug = struct.pack("<11H", *slots)
+    if debug_header_size is not None:
+        debug = debug.ljust(debug_header_size, b"\xff")
+    header = bytearray(64)
+    struct.pack_into("<iII", header, 0, -1, 19990903, age)
+    struct.pack_into("<H", header, 20, symbol_records)
+    struct.pack_into("<i", header, 48, len(debug))
+    return bytes(header) + debug
+
+
+def _database(records, dbi=None, extra=(), block_size=4096):
+    """Streams 0-5 as build_pdb lays them out (sections in 4, symbol records in 5), then ``extra``."""
+    streams = [b"", _info(), b"", dbi or _dbi(_slots()), section_headers(0x1000, 0x2000), records, *extra]
+    return build_msf(streams, block_size=block_size)
+
+
+def _peak(function, *args, **kwargs):
+    """(the result, or the ParseError raised, and the peak of traced memory) of one call."""
+    tracemalloc.start()
+    try:
+        try:
+            result = function(*args, **kwargs)
+        except ParseError as exc:
+            result = exc
+        return result, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_huge_dbi_debug_header_is_not_read_whole():
+    # Only its first 11 stream indexes are used; reading all 4 MiB of it took about 26 times its size.
+    data = _database(public("_f@4", 1, 0x10) + END, dbi=_dbi(_slots(), debug_header_size=BIG))
+    info, peak = _peak(read_pdb, data)
+    assert info.publics == (PublicSymbol("_f@4", 0x1010, True),)
+    assert peak < 3 * len(data) + (1 << 20)
+    assert read_pdb_identity(data) == (GUID, 1, 1)
+
+
+def test_overlapping_public_records_make_no_publics():
+    # 4-byte S_PUB32 records whose fields and names would be read from the records after them.
+    # Reading them made one public per 4 bytes (about 48 times the input in memory).
+    data = _database(b"\x02\x00\x0e\x11" * (BIG // 4))
+    began = time.perf_counter()
+    assert read_pdb(data).publics == ()
+    assert time.perf_counter() - began < 30  # catches an algorithmic regression only, not a benchmark
+    smaller = _database(b"\x02\x00\x0e\x11" * (BIG // 64))  # tracing every allocation slows the loop down
+    info, peak = _peak(read_pdb, smaller)
+    assert info.publics == () and peak < 3 * len(smaller) + (1 << 20)
+
+
+def test_public_records_are_read_inside_their_own_bounds():
+    good = public("_good", 1, 0x10)
+    no_room = struct.pack("<HHIIH", 12, S_PUB32, 1, 0x20, 1)  # flags, offset and segment, but no name
+    assert read_pdb(_database(good + no_room + END)).publics == (PublicSymbol("_good", 0x1010, True),)
+    cut = struct.pack("<HHIIH", 40, S_PUB32, 1, 0x30, 1) + b"late\0"  # longer than the stream
+    assert read_pdb(_database(good + cut)).publics == (PublicSymbol("_good", 0x1010, True),)
+    # A name whose NUL lies in the next record is not read across the record boundary.
+    unterminated = struct.pack("<HHIIH", 14, S_PUB32, 1, 0x40, 1) + b"ab"
+    with pytest.raises(ParseError, match="public name"):
+        read_pdb(_database(good + unterminated + END))
+
+
+def test_the_number_of_publics_is_capped(monkeypatch):
+    data = build_pdb([public(f"_f{i}", 1, 4 * i) for i in range(20)])
+    assert len(read_pdb(data).publics) == 20
+    monkeypatch.setattr(pdb_module, "MAX_PUBLICS", 10)
+    with pytest.raises(ParseError, match="too many public symbols"):
+        read_pdb(data)
+    monkeypatch.setattr(pdb_module, "MAX_PUBLICS", 20)
+    assert len(read_pdb(data).publics) == 20
+
+
+def test_a_large_omap_table_is_kept_compact(monkeypatch):
+    count = BIG // 8
+    pairs = struct.pack(f"<{2 * count}I", *[v for i in range(count) for v in (0x5000 + 16 * i, 0x1000 + 16 * i)])
+    data = _database(public("moved", 1, 0x20) + END, dbi=_dbi(_slots(omap=6, original=7)),
+                     extra=(pairs, section_headers(0x5000)))
+    info, peak = _peak(read_pdb, data)
+    assert info.publics == (PublicSymbol("moved", 0x1020, True),)
+    assert peak < 3 * len(data) + (1 << 20)
+    monkeypatch.setattr(pdb_module, "MAX_OMAP_ENTRIES", count - 1)
+    with pytest.raises(ParseError, match="OMAP table"):
+        read_pdb(data)
+
+
+def _msf_with_directory(directory, block_size=4096):
+    """An MSF file holding only ``directory`` (its block list from block 3 on, then the directory)."""
+    directory_blocks = -(-len(directory) // block_size)
+    map_blocks = -(-4 * directory_blocks // block_size)
+    first = 3 + map_blocks
+    block_map = struct.pack(f"<{directory_blocks}I", *range(first, first + directory_blocks))
+    superblock = MSF7_MAGIC + struct.pack("<IIIIII", block_size, 1, first + directory_blocks, len(directory), 0, 3)
+    return (superblock.ljust(block_size, b"\0") + bytes(2 * block_size)
+            + block_map.ljust(map_blocks * block_size, b"\0") + directory.ljust(directory_blocks * block_size, b"\0"))
+
+
+def test_stream_block_lists_are_decoded_only_when_a_stream_is_read():
+    # 1,024 streams of 4 MiB whose 1,048,576 block numbers are all out of range: opening the file must not
+    # turn them into Python ints, and only reading a stream finds the bad blocks.
+    streams = 1024
+    directory = (struct.pack("<I", streams) + struct.pack("<I", BIG) * streams
+                 + struct.pack("<I", 0xFFFFFFF0) * (streams * (BIG // 4096)))
+    data = _msf_with_directory(directory)
+    msf, peak = _peak(Msf, data)
+    assert isinstance(msf, Msf), msf
+    assert peak < 3 * len(data) + (1 << 20)
+    assert msf.stream_size(5) == BIG
+    with pytest.raises(ParseError, match="block index out of range"):
+        msf.stream(5)
+    with pytest.raises(ParseError, match="block index out of range"):
+        msf.read_range(5, 100, 10)
+
+
+def test_sizes_larger_than_the_file_are_rejected_without_large_allocations():
+    data = bytearray(build_msf([b"abc", b"xyz"], block_size=4096))
+    struct.pack_into("<I", data, 44, 0x7FFFFFFF)  # the stream directory claims 2 GiB
+    result, peak = _peak(Msf, bytes(data))
+    assert isinstance(result, ParseError) and peak < 4 * len(data) + (1 << 20)
+    data = _msf_with_directory(struct.pack("<II", 1, 0xFFFFFFF0))  # one stream of almost 4 GiB
+    result, peak = _peak(Msf, data)
+    assert isinstance(result, ParseError) and "-byte file" in str(result)
+    assert peak < 4 * len(data) + (1 << 20)
+    with pytest.raises(ParseError, match="truncated stream blocks"):
+        Msf(_msf_with_directory(struct.pack("<II", 1, 4096)))  # the stream's block list is missing
+
+
+def test_read_range_gathers_only_the_blocks_it_needs():
+    payload = bytes(range(256)) * 8  # 2,048 bytes in four 512-byte blocks
+    msf = Msf(build_msf([b"", payload], block_size=512))
+    assert msf.read_range(1, 500, 30) == payload[500:530]
+    assert msf.read_range(1, 0, len(payload)) == payload == msf.stream(1)
+    assert msf.read_range(1, 2048, 0) == b""
+    for offset, size in ((-1, 4), (0, -1), (2040, 9), (2049, 0)):
+        with pytest.raises(ParseError, match="truncated"):
+            msf.read_range(1, offset, size)
+    for index in (2, -1):
+        with pytest.raises(ParseError, match="missing"):
+            msf.read_range(index, 0, 1)
+
+
+@pytest.mark.parametrize("offset,value,message", [
+    (48, -2, "negative DBI optional debug header size"),
+    (48, 1000, "truncated DBI optional debug header"),
+    (24, -1000, "truncated DBI optional debug header"),
+])
+def test_bad_dbi_debug_header_bounds(offset, value, message):
+    dbi = bytearray(_dbi(_slots()))
+    struct.pack_into("<i", dbi, offset, value)
+    data = _database(END, dbi=bytes(dbi))
+    for reader in (read_pdb, read_pdb_identity):
+        with pytest.raises(ParseError, match=message):
+            reader(data)
+
+
+def test_short_info_and_dbi_headers_are_rejected():
+    with pytest.raises(ParseError, match="PDB info stream"):
+        read_pdb_identity(build_msf([b"", _info()[:27], b"", _dbi(_slots())]))
+    with pytest.raises(ParseError, match="DBI header"):
+        read_pdb_identity(build_msf([b"", _info(), b"", _dbi(_slots())[:63]]))
+
+
+def test_section_headers_beyond_the_segment_range_are_not_read(monkeypatch):
+    data = build_pdb([public("one", 1, 0), public("two", 2, 0)])
+    assert [p.name for p in read_pdb(data).publics] == ["one", "two"]
+    monkeypatch.setattr(pdb_module, "_MAX_SECTION_BYTES", 40)  # one section header
+    assert [p.name for p in read_pdb(data).publics] == ["one"]
+
+
+def test_reading_publics_can_be_cancelled(monkeypatch):
+    data = build_pdb([public(f"_f{i}", 1, 4 * i) for i in range(5)])
+    with pytest.raises(ParseError, match="cancelled"):
+        read_pdb(data, should_stop=lambda: True)
+    calls = []
+
+    def later():
+        calls.append(None)
+        return len(calls) > 1
+
+    monkeypatch.setattr(pdb_module, "_STOP_INTERVAL", 2)  # polled within the record loop too
+    with pytest.raises(ParseError, match="cancelled"):
+        read_pdb(data, should_stop=later)
+    assert len(calls) == 2
+    assert len(read_pdb(data, should_stop=lambda: False).publics) == 5
+
+
+def test_fuzzed_stream_ranges_and_identities_raise_only_parse_errors():
+    rng = random.Random(23)
+    database = build_pdb([public(f"_f{i}@4", 1 + i % 2, 4 * i) for i in range(12)], omap=[(0x5000, 0x1000)],
+                         original_sections=(0x5000, 0x6000))
+    msf = Msf(database)
+    block_size = msf.block_size
+    block_map = struct.unpack_from("<I", database, 52)[0]
+    directory = struct.unpack_from("<I", database, block_map * block_size)[0] * block_size
+    stream_count = struct.unpack_from("<I", database, directory)[0]
+    dbi = msf._block_list(3, 0, 1)[0] * block_size
+    # Inflatable fields: superblock sizes, every stream size, the DBI substream sizes and the debug header size.
+    fields = ([40, 44, 52] + [directory + 4 + 4 * i for i in range(stream_count)]
+              + [dbi + offset for offset in range(24, 56, 4)])
+    values = [0, 1, 22, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFF0, 0xFFFFFFFF]
+    for _ in range(2000):
+        data = bytearray(database)
+        for _ in range(rng.randint(1, 4)):
+            if rng.random() < 0.6:
+                struct.pack_into("<I", data, rng.choice(fields), rng.choice(values + [rng.getrandbits(32)]))
+            else:
+                data[rng.randrange(len(data))] = rng.randrange(256)
+        try:
+            read_pdb_identity(bytes(data))
+        except ParseError:
+            pass
+        try:
+            mutated = Msf(bytes(data))
+        except ParseError:
+            continue
+        for _ in range(4):
+            index = rng.randrange(stream_count + 2)
+            offset = rng.choice([0, 1, 22, 64, 511, 512, rng.getrandbits(16), rng.getrandbits(32)])
+            size = rng.choice([0, 1, 22, 64, 512, 4096, rng.getrandbits(16), rng.getrandbits(32)])
+            try:
+                mutated.read_range(index, offset, size)
+            except ParseError:
+                pass

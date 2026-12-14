@@ -709,6 +709,20 @@ def test_export_without_the_pdb(registered, tmp_path, ui):
     assert summary.pdb == "" and summary.entries == 1 and summary.unnamed == 2
 
 
+def test_the_export_can_be_cancelled_while_the_pdb_is_read(registered, tmp_path, ui, monkeypatch):
+    dll, pdb = dll_with_pdb(tmp_path)
+    (tmp_path / "vendor.pdb").write_bytes(pdb)
+    monkeypatch.setattr(bn.BackgroundTaskThread, "start", lambda self: None)  # started, not yet run
+    bn.queue_response("get_open_filename_input", dll)
+    task = plugin.export_map_command(make_view())
+    assert task.can_cancel
+    task.cancel()
+    bn.queue_response("get_save_filename_input", str(tmp_path / "vendor.json.gz"))
+    task.run()
+    assert task.summary is None and not (tmp_path / "vendor.json.gz").exists()
+    assert logged("was cancelled; nothing was written", "info") and not bn.MESSAGES
+
+
 def test_export_with_a_wrong_pdb_reports_the_mismatch(registered, tmp_path, ui):
     dll, _pdb = dll_with_pdb(tmp_path)
     wrong = tmp_path / "wrong.pdb"

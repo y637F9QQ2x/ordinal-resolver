@@ -99,6 +99,37 @@ def test_read_limited(tmp_path):
         read_limited(tmp_path / "missing", 10)
 
 
+def test_read_limited_rejects_an_oversize_file_before_reading_it(tmp_path, monkeypatch):
+    # A 1 GiB limit (program databases) must not mean reading 1 GiB of a larger file only to reject it.
+    path = tmp_path / "big"
+    path.write_bytes(b"x" * 4096)
+    reads = []
+    real_open = open
+
+    class Handle:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self.handle.close()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def read(self, size=-1):
+            reads.append(size)
+            return self.handle.read(size)
+
+    monkeypatch.setattr(map_files, "open", lambda *args, **kwargs: Handle(real_open(*args, **kwargs)), raising=False)
+    with pytest.raises(ParseError, match="larger than 100 bytes"):
+        read_limited(path, 100)
+    assert reads == []
+    assert read_limited(path, 4096) == b"x" * 4096 and reads == [4097]
+
+
 # ------------------------------------------------------------------ map sources
 
 

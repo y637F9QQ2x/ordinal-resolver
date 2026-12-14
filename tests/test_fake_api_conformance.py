@@ -172,6 +172,8 @@ ATTRIBUTES = [
     ("binaryview.py", "BinaryView", "parent_view", fake.BinaryView),
     ("binaryview.py", "BinaryView", "image_base", fake.BinaryView),
     ("binaryview.py", "BinaryView", "start", fake.BinaryView),
+    ("binaryview.py", "BinaryView", "length", fake.BinaryView),
+    ("binaryview.py", "BinaryView", "end", fake.BinaryView),
     ("binaryview.py", "Tag", "data", fake.Tag),
     ("types.py", "CoreSymbol", "auto", fake.Symbol),
 ]
@@ -186,6 +188,62 @@ def test_attributes_exist_in_the_real_api(file, cls, name, fake_class):
     probe = fake_class.__dict__.get(name)
     assert probe is not None or name in getattr(fake_class.__init__, "__code__").co_names, \
         f"the fake {fake_class.__name__} does not provide {name}"
+
+
+#: Fake classes and the real classes they stand in for.
+MIRRORED = [
+    ("binaryview.py", "BinaryView", fake.BinaryView),
+    ("binaryview.py", "BinaryViewType", fake.BinaryViewType),
+    ("binaryview.py", "Segment", fake.Segment),
+    ("binaryview.py", "Section", fake.Section),
+    ("binaryview.py", "DataVariable", fake.DataVariable),
+    ("binaryview.py", "Tag", fake.Tag),
+    ("binaryview.py", "TagType", fake.TagType),
+    ("types.py", "Symbol", fake.Symbol),
+    ("types.py", "Type", fake.Type),
+    ("types.py", "PointerType", fake.PointerType),
+    ("types.py", "QualifiedName", fake.QualifiedName),
+    ("types.py", "NameSpace", fake.NameSpace),
+    ("externallibrary.py", "ExternalLibrary", fake.ExternalLibrary),
+    ("externallibrary.py", "ExternalLocation", fake.ExternalLocation),
+    ("project.py", "Project", fake.Project),
+    ("project.py", "ProjectFile", fake.ProjectFile),
+    ("filemetadata.py", "FileMetadata", fake.FileMetadata),
+    ("platform.py", "Platform", fake.Platform),
+    ("typelibrary.py", "TypeLibrary", fake.TypeLibrary),
+    ("architecture.py", "Architecture", fake.Architecture),
+    ("settings.py", "Settings", fake.Settings),
+    ("plugin.py", "PluginCommand", fake.PluginCommand),
+    ("plugin.py", "BackgroundTask", fake.BackgroundTask),
+    ("plugin.py", "BackgroundTaskThread", fake.BackgroundTaskThread),
+    ("function.py", "Function", fake.Function),
+]
+
+
+def _real_dunders(file, cls):
+    """Dunder methods of ``cls`` and of its base classes defined in the same file."""
+    classes = {n.name: n for n in _parse(file).body if isinstance(n, ast.ClassDef)}
+    assert cls in classes, f"{cls} not found in {file}"
+    found, pending, seen = set(), [cls], set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in classes:
+            continue
+        seen.add(name)
+        node = classes[name]
+        found |= {n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  and n.name.startswith("__") and n.name.endswith("__")}
+        pending += [base.id if isinstance(base, ast.Name) else getattr(base, "attr", "") for base in node.bases]
+    return found
+
+
+@pytest.mark.parametrize("file,cls,fake_class", MIRRORED, ids=lambda v: v if isinstance(v, str) else "")
+def test_fakes_define_no_dunder_the_real_class_lacks(file, cls, fake_class):
+    # A fake BinaryView.__len__ once hid that len() fails on a real view (the real class has only "length").
+    own = {name for name, value in vars(fake_class).items()
+           if name.startswith("__") and name.endswith("__") and inspect.isfunction(value)}
+    extra = own - {"__init__", "__repr__"} - _real_dunders(file, cls)
+    assert not extra, f"the fake {fake_class.__name__} defines {sorted(extra)}, which the real {cls} lacks"
 
 
 def test_the_real_settings_schema_has_the_aliases_property():

@@ -534,17 +534,18 @@ class ExportTask(bn.BackgroundTaskThread):
     """Export an ordinal map from a chosen DLL, import library or .def file in the background.
 
     Reading the file (and the PDB next to a DLL) and writing the map happen
-    here, not on the UI thread; ``summary`` holds what was written.
+    here, not on the UI thread; ``summary`` holds what was written.  It can
+    be cancelled while the PDB's public symbols are read.
     """
 
     def __init__(self, source: str) -> None:
-        super().__init__(f"{MENU}: exporting an ordinal map", False)
+        super().__init__(f"{MENU}: exporting an ordinal map", True)
         self.source = source
         self.summary: Optional[adapter.ExportSummary] = None
 
     def run(self) -> None:
         try:
-            self.summary = _export(self.source)
+            self.summary = _export(self.source, should_stop=lambda: bool(self.cancelled))
         except Exception:  # noqa: BLE001 - report instead of dying silently in a worker thread
             _failed("exporting an ordinal map")
 
@@ -560,7 +561,7 @@ def export_map_command(bv: Any) -> Optional[ExportTask]:
     return task
 
 
-def _export(source: str) -> Optional[adapter.ExportSummary]:
+def _export(source: str, should_stop: Optional[Callable[[], bool]] = None) -> Optional[adapter.ExportSummary]:
     """The body of :class:`ExportTask`: PDB lookup and question, save dialog, export and the closing message."""
     name = os.path.basename(source)
     pdb: Optional[str] = None
@@ -579,8 +580,11 @@ def _export(source: str) -> Optional[adapter.ExportSummary]:
         return None
     out = os.fspath(out)
     try:
-        summary = adapter.export_map(source, out, pdb_path=pdb)
+        summary = adapter.export_map(source, out, pdb_path=pdb, should_stop=should_stop)
     except (OSError, ParseError) as exc:
+        if should_stop is not None and should_stop():
+            adapter.log("info", f"exporting an ordinal map from {source} was cancelled; nothing was written")
+            return None
         adapter.log("error", f"could not export an ordinal map from {source}: {exc}")
         bn.show_message_box(MENU, f"Could not export an ordinal map:\n{exc}", bn.MessageBoxButtonSet.OKButtonSet,
                             bn.MessageBoxIcon.ErrorIcon)

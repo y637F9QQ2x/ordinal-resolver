@@ -815,9 +815,6 @@ class BinaryView:
     def length(self) -> int:
         return len(self._data)
 
-    def __len__(self) -> int:
-        return len(self._data)
-
     def read(self, addr: int, length: int) -> bytes:
         """The view's bytes, with every relocation applied (the real view reads relocated values)."""
         low = max(addr, self._start) - self._start
