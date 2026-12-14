@@ -10,7 +10,7 @@ import pytest
 
 from ordinal_resolver.core import pdb as pdb_module
 from ordinal_resolver.core.errors import ParseError
-from ordinal_resolver.core.ordinal_map import table_from_export_directory
+from ordinal_resolver.core.ordinal_map import MapTable, table_from_export_directory
 from ordinal_resolver.core.pdb import (
     S_PUB32,
     CodeView,
@@ -143,6 +143,17 @@ def test_table_with_pdb():
     assert table.as_dict() == {1: "Exported", 2: "Two"} and table.candidates == ((3, ("ThreeA", "ThreeB")),)
     assert table.source == "named with vendor.pdb" and table.arch == "x86"
     assert table_with_pdb(base, directory, info).source == "named exports"
+
+
+def test_exports_above_ordinal_65535_are_not_named_from_the_pdb():
+    # Base 0xFFFF puts the second export at 0x10000: a map with it would be rejected as a whole on load.
+    exports = [named(0xFFFF, "Named"), Export(0x10000, rva=TEXT_RVA + 0x10)]
+    directory = parse_export_directory(build_pe(exports, base=0xFFFF).data)
+    info = PdbInfo(GUID, 1, 1, (PublicSymbol("_Two@0", TEXT_RVA + 0x10, True),))
+    assert name_ordinal_only_exports(directory, list(info.publics)) == ({}, {})
+    table = table_with_pdb(table_from_export_directory(directory, "vendor"), directory, info)
+    assert table.as_dict() == {0xFFFF: "Named"}
+    assert len(MapTable.create(table.module, table.arch, table.as_dict())) == 1  # passes validation
 
 
 @pytest.mark.parametrize("data", [

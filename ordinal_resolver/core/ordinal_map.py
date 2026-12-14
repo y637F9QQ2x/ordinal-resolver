@@ -144,7 +144,7 @@ class OrdinalMap(Mapping[Key, str]):
     ``Mapping`` interface.
     """
 
-    __slots__ = ("_entries", "_origins", "_candidates", "_counts")
+    __slots__ = ("_entries", "_origins", "_candidates", "_counts", "_candidate_counts")
 
     def __init__(self, entries: Union[Mapping[Key, str], Iterable[Tuple[Key, str]], None] = None,
                  *, origin: str = "") -> None:
@@ -152,6 +152,7 @@ class OrdinalMap(Mapping[Key, str]):
         self._origins: Dict[Key, str] = {}
         self._candidates: Dict[Key, Tuple[Tuple[str, ...], str]] = {}
         self._counts: Dict[str, int] = {}
+        self._candidate_counts: Dict[str, int] = {}  # keeps has_module O(1)
         if entries is not None:
             items = entries.items() if isinstance(entries, Mapping) else entries
             for key, name in items:
@@ -196,8 +197,11 @@ class OrdinalMap(Mapping[Key, str]):
         unique = _valid_candidates(names)
         if unique is None:
             raise ValueError(f"candidates need 2 to {MAX_CANDIDATES} distinct valid names, not {names!r}")
-        if key in self._candidates and not overwrite:
-            return False
+        if key in self._candidates:
+            if not overwrite:
+                return False
+        else:
+            self._candidate_counts[key[0]] = self._candidate_counts.get(key[0], 0) + 1
         self._candidates[key] = (unique, str(origin))
         return True
 
@@ -243,6 +247,7 @@ class OrdinalMap(Mapping[Key, str]):
         result._origins = dict(self._origins)
         result._candidates = dict(self._candidates)
         result._counts = dict(self._counts)
+        result._candidate_counts = dict(self._candidate_counts)
         return result
 
     def lookup(self, module: str, ordinal: int) -> Optional[str]:
@@ -282,6 +287,7 @@ class OrdinalMap(Mapping[Key, str]):
         for key, (names, origin) in self._candidates.items():
             if key[0] in wanted:
                 result._candidates[key] = (names, origin)
+                result._candidate_counts[key[0]] = result._candidate_counts.get(key[0], 0) + 1
         return result
 
     def module_size(self, module: str) -> int:
@@ -293,7 +299,7 @@ class OrdinalMap(Mapping[Key, str]):
         wanted = normalize_module_name(module)
         if not wanted:
             return False
-        return bool(self._counts.get(wanted)) or any(key[0] == wanted for key in self._candidates)
+        return bool(self._counts.get(wanted)) or bool(self._candidate_counts.get(wanted))
 
     def modules(self) -> List[str]:
         return sorted({module for module, _ordinal in self._entries})
@@ -678,7 +684,8 @@ def ordinal_forwarders(directory: ExportDirectory) -> Dict[int, Forwarder]:
     named = directory.names_by_ordinal()
     result: Dict[int, Forwarder] = {}
     for entry in directory.entries:
-        if entry.name is not None or entry.ordinal in named or not entry.is_forwarder:
+        if (entry.name is not None or entry.ordinal in named or not entry.is_forwarder
+                or not _valid_ordinal(entry.ordinal)):
             continue
         target = parse_forwarder(entry.forwarder_name)
         if target is not None and target.ordinal is not None and normalize_module_name(target.module):

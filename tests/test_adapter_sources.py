@@ -1,7 +1,9 @@
 """Where the adapter finds ordinal maps: DLLs (by architecture and file name), map files, forwarders, aliases."""
 
 import dataclasses
+import gc
 import os
+import weakref
 
 import binaryninja as bn
 import pytest
@@ -325,6 +327,40 @@ def test_by_ordinal_forwarders_are_named_through_the_target_map(tmp_path):
     origin = sources.maps.origin("wsock32", 3000)
     assert origin.endswith(f"forwarded to ws2_32!#23 ({sample_map()})") and "wsock32.dll" in origin.lower()
     assert any("forwarded by ordinal, named through the target module's map" in d for d in sources.notes)
+
+
+def test_by_ordinal_forwarders_above_ordinal_65535_do_not_abort_the_run(tmp_path):
+    # Base 0xFFFF puts the forwarder at exporter ordinal 0x10000, which used to raise ValueError.
+    write_dll(tmp_path / "wsock32.dll", [named(0xFFFF, "x"), Export(0x10000, forwarder="WS2_32.#23")],
+              "WSOCK32.dll", base=0xFFFF)
+    bv = make_view(imports=(("WSOCK32.dll", 3), ("WS2_32.dll", 23)))
+    options = with_sample(dll_search_paths=(str(tmp_path),))
+    sources = adapter.load_maps(bv, ["wsock32", "ws2_32"], options)
+    assert sources.maps.lookup("wsock32", 0xFFFF) == "x" and sources.maps.lookup("ws2_32", 23) == "socket"
+    adapter.resolve_view(bv, options, dry_run=True)
+    adapter.resolve_view(bv, options)
+    assert bv.get_symbol_at(IAT + 4).raw_name == "socket"
+
+
+def test_inspected_export_directories_are_not_kept_for_the_whole_run(tmp_path, monkeypatch):
+    # A 64K-slot export table costs about 11 MB as objects; up to 1024 DLLs are inspected in one run.
+    write_dll(tmp_path / "ws2_32.dll", [named(77, "FromDll")], "WS2_32.dll")
+    write_dll(tmp_path / "wsock32.dll", [named(3, "Other")], "WSOCK32.dll")
+    directories, alive = [], []
+    original = adapter.inspect_dll
+
+    def tracking(path, *args, **kwargs):
+        gc.collect()
+        alive.append(sum(ref() is not None for ref in directories))
+        info = original(path, *args, **kwargs)
+        directories.append(weakref.ref(info.directory))
+        return info
+
+    monkeypatch.setattr(adapter, "inspect_dll", tracking)
+    bv = make_view(imports=(("WS2_32.dll", 77), ("WSOCK32.dll", 3)))
+    sources = adapter.load_maps(bv, ["ws2_32", "wsock32"], adapter.Options(dll_search_paths=(str(tmp_path),)))
+    assert sources.maps.lookup("ws2_32", 77) == "FromDll" and sources.maps.lookup("wsock32", 3) == "Other"
+    assert len(alive) == 2 and alive == [0, 0]
 
 
 def test_module_aliases(tmp_path):

@@ -29,7 +29,7 @@ from .byte_reader import ByteReader, BytesLike
 from .errors import ParseError
 from .import_lib import undecorate_c_name
 from .names import is_valid_symbol_name
-from .ordinal_map import MAX_CANDIDATES, MAX_TEXT_FIELD, MapTable
+from .ordinal_map import MAX_CANDIDATES, MAX_ORDINAL, MAX_TEXT_FIELD, MapTable
 from .pe_exports import ExportDirectory, _AddressSpace, parse_pe_headers
 
 __all__ = [
@@ -405,7 +405,8 @@ def name_ordinal_only_exports(directory: ExportDirectory, publics: List[PublicSy
     candidates: Dict[int, Tuple[str, ...]] = {}
     found_by_rva: Dict[int, List[str]] = {}
     for entry in directory.entries:
-        if entry.name is not None or entry.ordinal in named or entry.is_forwarder or entry.ordinal in names:
+        if (entry.name is not None or entry.ordinal in named or entry.is_forwarder or entry.ordinal in names
+                or entry.ordinal > MAX_ORDINAL):  # Base + index above 65535: no import can use it
             continue
         found = found_by_rva.get(entry.rva)
         if found is None:

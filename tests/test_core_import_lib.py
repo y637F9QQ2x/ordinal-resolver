@@ -268,6 +268,25 @@ def test_bad_def_files(text, message):
         parse_def(text)
 
 
+def test_def_names_with_x86_decorations_are_not_ordinals():
+    # MinGW and Wine .def files decorate stdcall names; "name@N" is one name, only " @N" is an ordinal.
+    text = b'LIBRARY "WS2_32.dll"\nEXPORTS\nclosesocket@4\nWSAStartup@8\naccept@12\nbind@12\n'
+    assert parse_def(text) == ("WS2_32.dll", {})
+    text = b"LIBRARY WS2_32.dll\nEXPORTS\naccept@12 @1\nbind@12 @2 NONAME\n@fast@8 @3\nsend@16=_send@16 @19\n"
+    assert parse_def(text) == ("WS2_32.dll", {1: "accept", 2: "bind", 3: "fast", 19: "send"})
+    assert parse_def(b'EXPORTS\n "quoted@4"@5\n ?Cpp@@YAXXZ @6\n vec@@8 @7\n') == (
+        "", {5: "quoted", 6: "?Cpp@@YAXXZ", 7: "vec@@8"})
+    for line in (b" @ 1\n", b" @\n"):
+        with pytest.raises(ParseError, match="malformed EXPORTS entry"):
+            parse_def(b"EXPORTS\n" + line)
+
+
+def test_quoted_library_name_with_spaces():
+    assert parse_def(b'LIBRARY "my lib.dll" BASE=0x10000000\nEXPORTS\nfoo @1\n') == ("my lib.dll", {1: "foo"})
+    assert def_table(b'NAME "my lib.dll"\nEXPORTS\nfoo @1\n').module == "my lib"
+    assert parse_def(b'LIBRARY ""\nEXPORTS\nfoo @1\n') == ("", {1: "foo"})
+
+
 def test_def_without_any_module_name():
     with pytest.raises(ParseError, match="names no LIBRARY"):
         def_table(b"EXPORTS\n x @1\n")

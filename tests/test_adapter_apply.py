@@ -1013,6 +1013,34 @@ def test_a_damaged_state_reads_as_empty(stored):
     assert outcome.applied.renamed == 2 and len(records(bv)) == 2  # a damaged state is rewritten
 
 
+def test_an_oversized_state_is_neither_read_nor_overwritten(tmp_path, monkeypatch):
+    # A state over MAX_RECORDS_TEXT used to read as empty and writable, so the next run replaced every record.
+    bv = make_view()
+    adapter.resolve_view(bv, options())
+    stored = bv.query_metadata(adapter.STATE_KEY)
+    assert adapter.revertible(bv) == (6, 1)
+    monkeypatch.setattr(adapter, "MAX_RECORDS_TEXT", len(stored) - 1)
+    assert adapter.revertible(bv) == (0, 0)
+    assert logged(f"the per-view state {adapter.STATE_KEY} is larger than")
+    path = tmp_path / "map.json"
+    save_map_file(path, MapDocument.create([MapTable.create("ws2_32", "any", {77: "WSAFromMap"})]))
+    assert adapter.resolve_view(bv, adapter.Options(map_paths=(str(path),))).applied.renamed == 2
+    assert bv.query_metadata(adapter.STATE_KEY) == stored
+    assert adapter.revert(bv).restored == 0 and bv.query_metadata(adapter.STATE_KEY) == stored
+    monkeypatch.undo()
+    assert adapter.revertible(bv) == (6, 1)
+
+
+def test_a_state_too_large_to_read_back_is_not_written(monkeypatch):
+    bv = make_view()
+    monkeypatch.setattr(adapter, "MAX_RECORDS_TEXT", 64)
+    outcome = adapter.resolve_view(bv, options())
+    assert outcome.applied.renamed == 6
+    assert any("cannot be reverted" in error for error in outcome.applied.errors)
+    with pytest.raises(KeyError):
+        bv.query_metadata(adapter.STATE_KEY)
+
+
 def test_a_state_of_another_version_is_neither_read_nor_overwritten():
     bv = make_view(imports=(("WS2_32.dll", 23), ("WS2_32.dll", 77)))
     newer = json.dumps({"format": adapter.STATE_FORMAT, "version": 2, "tags": [IAT + 4],

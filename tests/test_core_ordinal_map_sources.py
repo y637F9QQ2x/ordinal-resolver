@@ -66,6 +66,25 @@ def test_module_counts():
     assert maps.has_module("mfc42") and maps.module_size("mfc42") == 0
 
 
+class _NoScan(dict):
+    """Candidates that fail the test when has_module walks all of them."""
+
+    def __iter__(self):
+        raise AssertionError("has_module scanned every candidate")
+
+
+def test_has_module_does_not_scan_the_candidates():
+    # The planner asks once per unresolved placeholder; a scan made that O(placeholders x candidates).
+    maps = OrdinalMap()
+    maps.add_candidates("mfc42", 5, ["A", "B"])
+    maps.add_candidates("mfc42", 5, ["C", "D"], overwrite=True)
+    copied, kept, dropped = maps.copy(), maps.subset(["MFC42.DLL"]), maps.subset(["other"])
+    for view in (maps, copied, kept, dropped):
+        view._candidates = _NoScan(view._candidates)
+    assert maps.has_module("mfc42") and not maps.has_module("ws2_32")
+    assert copied.has_module("mfc42") and kept.has_module("mfc42") and not dropped.has_module("mfc42")
+
+
 def test_candidates():
     maps = OrdinalMap()
     assert maps.add_candidates("MFC42.DLL", 300, ["A", "B", "A", "C"], origin="vendor.lib")
@@ -186,6 +205,10 @@ def test_forwarders_name_ordinal_only_exports():
     directory = parse_export_directory(build_pe(exports, dll_name="shlwapi.dll").data)
     assert forwarder_names(directory) == {2: "AppendMenuW"}
     assert ordinal_forwarders(directory) == {3: Forwarder("WS2_32", None, 23)}
+    # Base + index can pass 65535; no import can name such an exporter ordinal.
+    high = parse_export_directory(build_pe([named(0xFFFF, "x"), Export(0x10000, forwarder="WS2_32.#23")],
+                                           base=0xFFFF).data)
+    assert ordinal_forwarders(high) == {}
     table = table_from_export_directory(directory)
     assert table.as_dict() == {1: "Plain", 2: "AppendMenuW", 4: "NamedForward"}
     assert table_from_export_directory(directory, forwarders=False).as_dict() == {1: "Plain", 4: "NamedForward"}

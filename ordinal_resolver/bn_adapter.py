@@ -634,23 +634,48 @@ def inspect_dll(path: str, extra_modules: Sequence[str] = ()) -> DllInfo:
     return DllInfo(path, directory, tuple(modules))
 
 
+@dataclass(frozen=True)
+class _DllExports:
+    """What a run needs of an inspected DLL once its export directory has been read.
+
+    Keeping this instead of the :class:`DllInfo` lets the export directory (one
+    object per export-table slot) be freed as soon as the DLL is inspected.
+    """
+
+    path: str
+    arch: str
+    modules: Tuple[str, ...]
+    ordinals: Tuple[Tuple[int, str], ...]
+    by_ordinal: Dict[int, Forwarder]
+    forwarded: int
+
+
+def _dll_exports(info: DllInfo) -> _DllExports:
+    module = info.modules[0] if info.modules else "dll"  # the table's module name itself is not used
+    plain = table_from_export_directory(info.directory, module, forwarders=False)
+    table = table_from_export_directory(info.directory, module)
+    return _DllExports(info.path, info.arch, info.modules, table.ordinals, ordinal_forwarders(info.directory),
+                       len(table) - len(plain))
+
+
+def _exports_map(exports: _DllExports, origin: str, wanted: Optional[Set[str]] = None,
+                 ) -> Tuple[OrdinalMap, List[Tuple[str, int, Forwarder, str]], int]:
+    result = OrdinalMap()
+    pending: List[Tuple[str, int, Forwarder, str]] = []
+    for module in exports.modules:
+        if wanted is not None and module not in wanted:
+            continue
+        for ordinal, name in exports.ordinals:
+            result.add(module, ordinal, name, origin=origin)
+        for ordinal, target in exports.by_ordinal.items():
+            pending.append((module, ordinal, target, origin))
+    return result, pending, exports.forwarded
+
+
 def _dll_map(info: DllInfo, origin: str, wanted: Optional[Set[str]] = None,
              ) -> Tuple[OrdinalMap, List[Tuple[str, int, Forwarder, str]], int]:
     """(map, '#n' forwarders, entries named after a by-name forwarder) of a DLL for the modules it answers to."""
-    result = OrdinalMap()
-    pending: List[Tuple[str, int, Forwarder, str]] = []
-    plain = table_from_export_directory(info.directory, info.modules[0], forwarders=False)
-    table = table_from_export_directory(info.directory, info.modules[0])
-    forwarded = len(table) - len(plain)
-    by_ordinal = ordinal_forwarders(info.directory)
-    for module in info.modules:
-        if wanted is not None and module not in wanted:
-            continue
-        for ordinal, name in table.ordinals:
-            result.add(module, ordinal, name, origin=origin)
-        for ordinal, target in by_ordinal.items():
-            pending.append((module, ordinal, target, origin))
-    return result, pending, forwarded
+    return _exports_map(_dll_exports(info), origin, wanted)
 
 
 def map_from_dll(path: str) -> Tuple[OrdinalMap, str]:
@@ -859,7 +884,7 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
     locations = _binary_locations(bv) if options.search_binary_location else None
     dll_parts: List[Tuple[OrdinalMap, Callable[[int, int], str]]] = []
     notes: List[str] = []
-    cache: Dict[str, Optional[DllInfo]] = {}
+    cache: Dict[str, Optional[_DllExports]] = {}  # never the export directories: they can be ~11 MB each
     listings: Dict[str, Dict[str, Tuple[str, str]]] = {}
     dll_modules = sorted(wanted)
     if len(dll_modules) > MAX_DLL_MODULES:
@@ -874,7 +899,7 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
             _check_stop(should_stop)
             if candidate not in cache:
                 try:
-                    cache[candidate] = inspect_dll(candidate)
+                    cache[candidate] = _dll_exports(inspect_dll(candidate))
                 except (OSError, ParseError) as exc:
                     cache[candidate] = None
                     sources.errors.append(f"{candidate}: {exc}")
@@ -892,8 +917,9 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
                 searched = ", ".join(d.strip() for d in options.dll_search_paths if isinstance(d, str) and d.strip())
                 notes.append(f"{names} not found (for {arch or 'this architecture'}) in: {searched}")
             continue
-        info = DllInfo(used.path, used.directory, tuple(dict.fromkeys(used.modules + (module,))))
-        part, part_pending, forwarded = _dll_map(info, used.path, wanted)
+        info = _DllExports(used.path, used.arch, tuple(dict.fromkeys(used.modules + (module,))), used.ordinals,
+                           used.by_ordinal, used.forwarded)
+        part, part_pending, forwarded = _exports_map(info, used.path, wanted)
         pending += part_pending
         suffix = f"; {forwarded} ordinal-only forwarder(s) named after their target" if forwarded else ""
         dll_parts.append((part, lambda relevant, new, i=info, s=suffix:
@@ -954,7 +980,11 @@ def _resolve_forwarders(sources: MapSources, pending: List[Tuple[str, int, Forwa
             if name is None:
                 continue
             via = maps.origin(target_module, target.ordinal) or "?"
-            maps.add(module, ordinal, name, origin=f"{origin}: forwarded to {target_module}!#{target.ordinal} ({via})")
+            try:
+                maps.add(module, ordinal, name,
+                         origin=f"{origin}: forwarded to {target_module}!#{target.ordinal} ({via})")
+            except ValueError:  # an exporter ordinal no import can use (above 65535)
+                continue
             resolved += 1
             progress = True
         if not progress:
@@ -1294,6 +1324,11 @@ def _state(bv: Any) -> Tuple[Dict[str, Any], bool]:
     raw = _query_metadata(bv, STATE_KEY)
     if raw is _ABSENT:
         return {part: _load_json_metadata(bv, key) for part, key in _LEGACY_KEYS.items()}, True
+    if isinstance(raw, str) and len(raw) > MAX_RECORDS_TEXT:
+        # Too large to read safely, but not damaged: overwriting it would lose every revert record.
+        log("warn", f"the per-view state {STATE_KEY} is larger than {MAX_RECORDS_TEXT} characters; it is "
+                    f"neither read nor changed")
+        return {}, False
     value = _parse_json_text(raw)
     if not isinstance(value, dict) or value.get("format") != STATE_FORMAT:
         return {}, True
@@ -1338,16 +1373,18 @@ def _remove_metadata_if_present(bv: Any, key: str) -> None:
         pass
 
 
-def _store_state(bv: Any, **parts: List[Any]) -> None:
+def _store_state(bv: Any, **parts: List[Any]) -> Optional[str]:
     """Replace ``parts`` ("renames", "tags", "type_libraries") of the per-view state, keeping the others.
 
     The state is written under ``STATE_KEY`` (removed when every part is
     empty), and the keys of earlier builds are removed, so the state lives in
-    one place.  A state of another version is left as it is.
+    one place.  A state of another version is left as it is.  A state too
+    large to be read back (``MAX_RECORDS_TEXT``) is not written: the stored
+    one is kept and the returned text says why; None when the state was stored.
     """
     current, writable = _state(bv)
     if not writable:
-        return
+        return None
     merged: Dict[str, List[Any]] = {
         "renames": _valid_records(current.get("renames")),
         "tags": _valid_tags(current.get("tags")),
@@ -1357,11 +1394,18 @@ def _store_state(bv: Any, **parts: List[Any]) -> None:
     if any(merged.values()):
         state = {"format": STATE_FORMAT, "version": STATE_VERSION}
         state.update(merged)
-        bv.store_metadata(STATE_KEY, json.dumps(state, sort_keys=True, separators=(",", ":")))
+        text = json.dumps(state, sort_keys=True, separators=(",", ":"))
+        if len(text) > MAX_RECORDS_TEXT:
+            problem = (f"the per-view state would be {len(text)} characters, more than the {MAX_RECORDS_TEXT} "
+                       f"that can be read back; it was not updated, so these changes cannot be reverted")
+            log("error", problem)
+            return problem
+        bv.store_metadata(STATE_KEY, text)
     else:
         _remove_metadata_if_present(bv, STATE_KEY)
     for key in _LEGACY_KEYS.values():
         _remove_metadata_if_present(bv, key)
+    return None
 
 
 def _load_records(bv: Any) -> List[Dict[str, Any]]:
@@ -1455,7 +1499,9 @@ def _retag(bv: Any, wanted: Dict[int, List[str]], result: ApplyResult) -> None:
                 tagged.append(address)
     result.tagged = len(set(tagged))
     if stale or tagged:
-        _store_state(bv, tags=sorted(set(tagged)))
+        problem = _store_state(bv, tags=sorted(set(tagged)))
+        if problem:
+            result.errors.append(problem)
         result.retagged = True
 
 
@@ -1541,7 +1587,9 @@ def apply_plan(bv: Any, plan: RenamePlan, view_symbols: Sequence[ViewSymbol], op
             result.attached_libraries = list(attached_now)
             changes["type_libraries"] = sorted(set(_load_libraries(bv)) | set(attached_now))
         if changes:
-            _store_state(bv, **changes)
+            problem = _store_state(bv, **changes)
+            if problem:
+                result.errors.append(problem)
     return result
 
 

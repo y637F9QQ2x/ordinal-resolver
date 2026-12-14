@@ -248,6 +248,24 @@ def test_markdown_escapes_links_images_and_entities():
     assert re.search(r"(?<!\\)[\[\]]", row) is None
 
 
+def test_markdown_lists_are_capped_but_the_text_reports_are_not():
+    # Undoing a large resolve and then reverting listed one bullet per record, freezing the report view.
+    count = MAX_REPORT_ROWS + 7
+    result = RevertResult(changed=count, missing=count, changed_items=[f"chg{i}" for i in range(count)],
+                          missing_items=[f"gone{i}" for i in range(count)], errors=[f"err{i}" for i in range(count)])
+    lines = revert_markdown(result).splitlines()
+    for prefix in ("* chg", "* gone", "* err"):
+        assert sum(line.startswith(prefix) for line in lines) == MAX_REPORT_ROWS
+    assert lines.count("... and 7 more (the plain-text report lists them all).") == 3
+    plain = revert_text(result)
+    assert all(plain.count(f"{word}{count - 1}\n") == 1 for word in ("chg", "gone", "err"))
+    applied = ApplyResult(errors=[f"bad{i}" for i in range(count)])
+    lines = plan_markdown(RenamePlan((), (), 0, ()), applied=applied, problems=["first"]).splitlines()
+    assert sum(line.startswith("* bad") for line in lines) == MAX_REPORT_ROWS - 1
+    assert "... and 8 more (the plain-text report lists them all)." in lines
+    assert f"bad{count - 1}" in plan_text(RenamePlan((), (), 0, ()), applied=applied)
+
+
 def test_markdown_tables_are_capped_but_the_text_report_is_not():
     count = MAX_REPORT_ROWS + 5
     actions = tuple(RenameAction(f"Ordinal_M_{i}", f"f{i}", "m", i, 0x10000 + 4 * i, "ImportAddressSymbol", f"f{i}")

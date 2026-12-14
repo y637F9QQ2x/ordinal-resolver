@@ -212,12 +212,31 @@ def tables_from_import_library(data: BytesLike, source: str = "") -> List[MapTab
 _DEF_SECTIONS = frozenset({"LIBRARY", "NAME", "EXPORTS", "IMPORTS", "DESCRIPTION", "STACKSIZE", "HEAPSIZE",
                            "SECTIONS", "SEGMENTS", "STUB", "VERSION", "CODE", "DATA"})
 _DEF_ATTRIBUTES = frozenset({"NONAME", "PRIVATE", "DATA", "CONSTANT"})
-_DEF_ENTRY = re.compile(r'(?P<name>"[^"]+"|[^\s=@;"]+)(?:\s*==?\s*(?P<internal>"[^"]+"|[^\s@;"]+))?'
+# As in LINK and LLVM, "@" inside a word belongs to the name ("closesocket@4", "@fast@8"); only an "@"
+# that starts a word ("name @4", "name @ 4", or right after a quoted name) introduces the ordinal.
+_DEF_ENTRY = re.compile(r'(?P<name>"[^"]+"|(?!@[\s0-9]|@$)[^\s=;"]+)'
+                        r'(?:\s*==?\s*(?P<internal>"[^"]+"|[^\s;"]+))?'
                         r'(?:\s*@\s*(?P<ordinal>[0-9]{1,5}))?(?P<rest>.*)')
+_STDCALL_NAME = re.compile(r"@?([^@?][^@]*)@[0-9]+")
 
 
 def _unquote(text: str) -> str:
     return text[1:-1] if len(text) >= 2 and text[0] == text[-1] == '"' else text
+
+
+def _def_export_name(name: str) -> str:
+    """An x86 decorated .def name (``closesocket@4``, ``@fast@8``) as the DLL exports it."""
+    match = _STDCALL_NAME.fullmatch(name)
+    return match.group(1) if match else name
+
+
+def _library_name(remainder: str) -> str:
+    """The name of a LIBRARY or NAME statement; a quoted name may contain spaces."""
+    if remainder.startswith('"'):
+        end = remainder.find('"', 1)
+        if end > 1:
+            return remainder[1:end]
+    return _unquote(remainder.split()[0])
 
 
 def _def_text(data: BytesLike) -> str:
@@ -257,7 +276,7 @@ def parse_def(data: BytesLike) -> Tuple[str, Dict[int, str]]:
             remainder = remainder.strip()
             if upper in ("LIBRARY", "NAME"):
                 if remainder:
-                    library = _unquote(remainder.split()[0])
+                    library = _library_name(remainder)
                 continue
             if upper != "EXPORTS" or not remainder:
                 continue
@@ -278,7 +297,7 @@ def parse_def(data: BytesLike) -> Tuple[str, Dict[int, str]]:
         ordinal = int(match.group("ordinal"))
         if not 1 <= ordinal <= MAX_ORDINAL:
             raise ParseError(f"line {number}: ordinal {ordinal} is outside 1..{MAX_ORDINAL}")
-        name = _unquote(match.group("name"))
+        name = _def_export_name(_unquote(match.group("name")))
         if not is_valid_symbol_name(name):
             raise ParseError(f"line {number}: invalid export name")
         if ordinal in found and found[ordinal] != name:

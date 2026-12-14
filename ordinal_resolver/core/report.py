@@ -267,7 +267,7 @@ def plan_markdown(plan: RenamePlan, *, title: str = "Ordinal Resolver", applied:
         lines.append("")
     issues = _problems(applied, problems)
     if issues:
-        lines += ["## Problems", ""] + [f"* {_cell(issue)}" for issue in issues] + [""]
+        lines += ["## Problems", ""] + _bullets(issues) + [""]
     if resolved:
         with_status = applied is not None
         with_note = any(row.note for row in resolved)
@@ -339,6 +339,13 @@ def _more_rows(total: int) -> List[str]:
     if total <= MAX_REPORT_ROWS:
         return []
     return ["", f"... and {total - MAX_REPORT_ROWS} more (the plain-text report lists them all)."]
+
+
+def _bullets(items: Iterable[object]) -> List[str]:
+    """A Markdown list of at most MAX_REPORT_ROWS items, like the tables."""
+    items = list(items)
+    lines = [f"* {_cell(item)}" for item in items[:MAX_REPORT_ROWS]]
+    return lines + _more_rows(len(items))
 
 
 def _sorted_mismatches(items: Iterable[Mismatch]) -> List[Mismatch]:
@@ -437,7 +444,7 @@ def revert_markdown(result: RevertResult, *, title: str = "Ordinal Resolver: rev
     for heading, items in (("Left alone (changed after the rename)", result.changed_items),
                            ("No longer present", result.missing_items), ("Problems", result.errors)):
         if items:
-            lines += [f"## {heading}", ""] + [f"* {_cell(item)}" for item in items] + [""]
+            lines += [f"## {heading}", ""] + _bullets(items) + [""]
     return "\n".join(lines)
 
 
