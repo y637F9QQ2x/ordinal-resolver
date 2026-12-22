@@ -122,9 +122,18 @@ def _valid_candidates(names: Any) -> Optional[Tuple[str, ...]]:
     return tuple(unique)
 
 
+def _joined(names: Iterable[str]) -> str:
+    """A candidate list as one deterministic text (sorted names joined by ``" | "``)."""
+    return " | ".join(sorted(names))
+
+
 @dataclass(frozen=True)
 class Conflict:
-    """Two sources name the same ``(module, ordinal)`` differently; ``kept`` is the name used."""
+    """Two sources name the same ``(module, ordinal)`` differently; ``kept`` is the name used.
+
+    For folded-code ordinals ``kept`` or ``other`` holds a candidate list as
+    its sorted names joined by ``" | "`` (see :meth:`OrdinalMap.update_from`).
+    """
 
     module: str
     ordinal: int
@@ -213,8 +222,18 @@ class OrdinalMap(Mapping[Key, str]):
         :class:`OrdinalMap`; ``origin`` replaces them.  When ``conflicts`` is a
         list, each entry of ``other`` that was not stored because this map
         already holds a *different* name for its key is appended to it.
+
+        Without ``overwrite``, disagreements about folded-code ordinals are
+        collected too: a candidate list of ``other`` that differs (as a set)
+        from the one this map keeps, a name of this map that is not among the
+        candidates ``other`` gives, and a name of ``other`` that is not among
+        the candidates this map holds (the name is then used, because a name
+        beats candidates).  Lists appear in ``Conflict.kept``/``other`` as
+        their sorted names joined by ``" | "``.
         """
         source_map = other if isinstance(other, OrdinalMap) else None
+        track = conflicts is not None and not overwrite
+        named_here: set = set()  # keys whose name came from ``other`` in this call
         stored = 0
         for (module, ordinal), name in other.items():
             if origin is not None:
@@ -225,6 +244,13 @@ class OrdinalMap(Mapping[Key, str]):
                 entry_origin = ""
             if self.add(module, ordinal, name, overwrite=overwrite, origin=entry_origin):
                 stored += 1
+                if track:
+                    key = self._checked_key(module, ordinal)
+                    named_here.add(key)
+                    folded = self._candidates.get(key)
+                    if folded is not None and name not in folded[0]:
+                        conflicts.append(Conflict(key[0], key[1], name, entry_origin,
+                                                  _joined(folded[0]), folded[1]))
             elif conflicts is not None:
                 key = self._checked_key(module, ordinal)
                 kept = self._entries[key]
@@ -232,8 +258,20 @@ class OrdinalMap(Mapping[Key, str]):
                     conflicts.append(Conflict(key[0], key[1], kept, self._origins.get(key, ""), name, entry_origin))
         if source_map is not None:
             for (module, ordinal), names, candidate_origin in source_map.candidate_items():
-                self.add_candidates(module, ordinal, names, overwrite=overwrite,
-                                    origin=candidate_origin if origin is None else origin)
+                entry_origin = candidate_origin if origin is None else origin
+                key = self._checked_key(module, ordinal)
+                previous = self._candidates.get(key)
+                added = self.add_candidates(module, ordinal, names, overwrite=overwrite, origin=entry_origin)
+                if not track:
+                    continue
+                kept_name = self._entries.get(key) if key not in named_here else None
+                if kept_name is not None:
+                    if kept_name not in names:
+                        conflicts.append(Conflict(key[0], key[1], kept_name, self._origins.get(key, ""),
+                                                  _joined(names), entry_origin))
+                elif not added and previous is not None and set(previous[0]) != set(names):
+                    conflicts.append(Conflict(key[0], key[1], _joined(previous[0]), previous[1],
+                                              _joined(names), entry_origin))
         return stored
 
     def merged(self, other: Mapping[Key, str], *, overwrite: bool = False) -> "OrdinalMap":

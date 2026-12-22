@@ -54,6 +54,11 @@ class RevertResult:
     missing_items: List[str] = field(default_factory=list)
     #: Type libraries Ordinal Resolver attached that stay attached (Binary Ninja cannot detach a type library).
     libraries_kept: List[str] = field(default_factory=list)
+    #: The user cancelled: only ``attempted`` of the ``total`` recorded renames were handled; the rest (and the
+    #: tags) stay recorded, so the next revert finishes the job.
+    cancelled: bool = False
+    attempted: int = 0
+    total: int = 0
 
     @property
     def records(self) -> int:

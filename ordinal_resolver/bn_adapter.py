@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -70,6 +71,7 @@ __all__ = [
     "ViewSymbol",
     "apply_plan",
     "begin_work",
+    "clear_source_cache",
     "collect_import_symbols",
     "count_records",
     "dll_pdb_status",
@@ -91,6 +93,7 @@ __all__ = [
     "resolve_view",
     "revert",
     "revertible",
+    "task_hooks",
     "unnamed_exports",
     "view_arch",
 ]
@@ -123,6 +126,9 @@ MAX_FORWARDER_DEPTH = 8
 MAX_PROJECT_FILES = 100_000
 #: Larger files are not read to find out which imports are made by ordinal.
 MAX_IMAGE_BYTES = 512 * 1024 * 1024
+#: Most parsed map sources kept between runs, and most ordinal entries (names plus candidate lists) they hold.
+MAX_CACHED_SOURCES = 1024
+MAX_CACHED_SOURCE_ENTRIES = 4_000_000
 _DATA_KINDS = ("ImportAddressSymbol", "ExternalSymbol")
 
 
@@ -223,6 +229,30 @@ def is_busy(bv: Any) -> Optional[str]:
     """What Ordinal Resolver is doing with ``bv``, or None."""
     with _BUSY_LOCK:
         return _BUSY.get(_view_key(bv))
+
+
+_StopHook = Optional[Callable[[], bool]]
+_ProgressHook = Optional[Callable[[str], None]]
+_HOOKS: Dict[Tuple[str, Any], Tuple[_StopHook, _ProgressHook]] = {}
+
+
+@contextmanager
+def task_hooks(bv: Any, should_stop: _StopHook = None, progress: _ProgressHook = None) -> Iterator[None]:
+    """While active, :func:`revert` on ``bv`` (called without its own hooks) polls ``should_stop`` and reports
+    ``progress``; the plugin's background task installs them around the call."""
+    key = _view_key(bv)
+    with _BUSY_LOCK:
+        _HOOKS[key] = (should_stop, progress)
+    try:
+        yield
+    finally:
+        with _BUSY_LOCK:
+            _HOOKS.pop(key, None)
+
+
+def _task_hooks_of(bv: Any) -> Tuple[_StopHook, _ProgressHook]:
+    with _BUSY_LOCK:
+        return _HOOKS.get(_view_key(bv), (None, None))
 
 
 # ---------------------------------------------------------------------------------------------- reading the view
@@ -388,13 +418,24 @@ def import_slots(bv: Any, warnings: Optional[List[str]] = None) -> Optional[Dict
     still holds the import lookup tables.  None when there is no parent view
     or it is not a readable PE file.  What the import-table parser skipped
     (damaged descriptors, caps) is logged at warn level and appended to
-    ``warnings``.
+    ``warnings``.  When ``warnings`` is a list, a None result also appends one
+    note there (logged at warn level) naming why the tables were not read.
     """
+    def unavailable(reason: str) -> None:
+        text = (f"import tables not read: {reason}; imports by ordinal were recognised only from IAT slots "
+                f"without a relocation, so names Binary Ninja assigned may not have been checked")
+        if warnings is None:
+            log("debug", text)
+        else:
+            _warn_all([text], warnings)
+
     try:
         parent = bv.parent_view
-    except Exception:  # noqa: BLE001 - an API or a view without a parent
+    except Exception as exc:  # noqa: BLE001 - an API or a view without a parent
+        unavailable(f"the view has no readable parent view ({exc})")
         return None
     if parent is None:
+        unavailable("the view has no raw parent view")
         return None
     try:
         start = getattr(parent, "start", 0)
@@ -405,18 +446,20 @@ def import_slots(bv: Any, warnings: Optional[List[str]] = None) -> Optional[Dict
             usable = all(isinstance(value, int) and not isinstance(value, bool) for value in (start, end))
             length = end - start if usable else 0
         if not isinstance(start, int) or not 0 < length <= MAX_IMAGE_BYTES:
-            log("debug", f"import tables not read: the file is {length} bytes")
+            unavailable(f"the file is {length} bytes (at most {MAX_IMAGE_BYTES} are read)")
             return None
         data = parent.read(start, length)
     except Exception as exc:  # noqa: BLE001
-        log("debug", f"import tables not read: {exc}")
+        unavailable(str(exc))
         return None
     if not isinstance(data, (bytes, bytearray)) or len(data) != length:
+        unavailable(f"reading the file's {length} bytes returned "
+                    f"{len(data) if isinstance(data, (bytes, bytearray)) else 'no data'}")
         return None
     try:
         table = parse_import_table(bytes(data))
     except ParseError as exc:
-        log("debug", f"import tables not read: {exc}")
+        unavailable(str(exc))
         return None
     _warn_all([f"import tables of the view's file: {w}" for w in table.warnings], warnings)
     base = _image_base(bv, table.image_base)
@@ -590,11 +633,41 @@ def find_dll(directory: str, module: str, file_names: Sequence[str] = (),
     return None
 
 
-def iter_map_files(paths: Sequence[str], warnings: Optional[List[str]] = None) -> Iterator[str]:
+def _source_module(name: str) -> str:
+    """The module a map-source file name stands for (``"WS2_32.Lib"`` -> ``"ws2_32"``), or ""."""
+    lowered = name.lower()
+    for suffix in sorted(SOURCE_SUFFIXES, key=len, reverse=True):
+        if lowered.endswith(suffix) and len(name) > len(suffix):
+            return normalize_module_name(name[: -len(suffix)])
+    return ""
+
+
+def _select_map_files(matches: List[str], wanted: Optional[Set[str]]) -> Tuple[List[str], int]:
+    """(at most ``MAX_MAP_FILES`` of ``matches`` in their given order, how many were taken for ``wanted``).
+
+    Without ``wanted`` the first ones are taken.  With it, the files named
+    after a wanted module come first, then the rest in case-insensitive order;
+    the selection keeps the order of ``matches`` (which decides precedence).
+    """
+    if len(matches) <= MAX_MAP_FILES:
+        return list(matches), 0
+    if not wanted:
+        return matches[:MAX_MAP_FILES], 0
+    by_case = sorted(matches, key=lambda n: (n.lower(), n))
+    preferred = [n for n in by_case if _source_module(n) in wanted][:MAX_MAP_FILES]
+    chosen = set(preferred)
+    chosen.update([n for n in by_case if n not in chosen][:MAX_MAP_FILES - len(preferred)])
+    return [n for n in matches if n in chosen], len(preferred)
+
+
+def iter_map_files(paths: Sequence[str], warnings: Optional[List[str]] = None,
+                   wanted: Optional[Set[str]] = None) -> Iterator[str]:
     """Map sources named by ``paths``: files as given, directories' map, ``.lib`` and ``.def`` files (sorted).
 
     A directory with more than ``MAX_MAP_FILES`` candidates is truncated, and a
-    warning is appended to ``warnings``.
+    warning is appended to ``warnings``.  ``wanted`` (normalised module names)
+    chooses which files survive the cut: the ones named after a wanted module
+    first, then the rest in case-insensitive alphabetical order.
     """
     for path in paths:
         if not isinstance(path, str) or not path.strip():
@@ -608,15 +681,76 @@ def iter_map_files(paths: Sequence[str], warnings: Optional[List[str]] = None) -
                     warnings.append(f"{path}: cannot list the directory ({exc})")
                 continue
             matches = [n for n in names if n.lower().endswith(SOURCE_SUFFIXES)]
+            selected, preferred = _select_map_files(matches, wanted)
             if len(matches) > MAX_MAP_FILES and warnings is not None:
-                warnings.append(f"{path}: {len(matches)} map files, only the first {MAX_MAP_FILES} "
-                                f"(alphabetically) are read")
-            for name in matches[:MAX_MAP_FILES]:
+                if preferred:
+                    warnings.append(f"{path}: {len(matches)} map files, only {MAX_MAP_FILES} are read: the "
+                                    f"{preferred} named after modules this view imports, then the first "
+                                    f"{MAX_MAP_FILES - preferred} of the rest (alphabetically)")
+                else:
+                    warnings.append(f"{path}: {len(matches)} map files, only the first {MAX_MAP_FILES} "
+                                    f"(alphabetically) are read")
+            for name in selected:
                 candidate = os.path.join(path, name)
                 if os.path.isfile(candidate):
                     yield candidate
         else:
             yield path
+
+
+# Parsed map sources, kept between runs: reading a large import library costs far more than parsing it, and
+# "Resolve automatically" reads every configured source on each open.  Keyed by the file's normalised path,
+# size, modification time and file id, so a changed file is read again.  The documents are frozen dataclasses
+# of tuples, so sharing one between runs cannot leak changes.  Failed reads are never cached.
+_SourceKey = Tuple[str, int, int, int]
+_SOURCE_CACHE_LOCK = threading.Lock()
+_SOURCE_CACHE: "OrderedDict[_SourceKey, Tuple[MapDocument, Tuple[str, ...], int]]" = OrderedDict()
+_SOURCE_CACHE_SIZE = {"entries": 0}
+
+
+def _source_cache_key(path: str) -> Optional[_SourceKey]:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.normcase(os.path.abspath(path)), info.st_size, info.st_mtime_ns, info.st_ino)
+
+
+def clear_source_cache() -> None:
+    """Forget every parsed map source (they are read again on the next run)."""
+    with _SOURCE_CACHE_LOCK:
+        _SOURCE_CACHE.clear()
+        _SOURCE_CACHE_SIZE["entries"] = 0
+
+
+def _cached_map_source(path: str, warnings: List[str]) -> MapDocument:
+    """:func:`load_map_source` through the cache.  What the parser skipped is appended to ``warnings`` on every
+    call, cache hit or not; ParseError and OSError propagate and leave nothing cached."""
+    key = _source_cache_key(path)
+    if key is not None:
+        with _SOURCE_CACHE_LOCK:
+            hit = _SOURCE_CACHE.get(key)
+            if hit is not None:
+                _SOURCE_CACHE.move_to_end(key)
+        if hit is not None:
+            warnings.extend(hit[1])
+            return hit[0]
+    skipped: List[str] = []
+    document = load_map_source(path, skipped)
+    warnings.extend(skipped)
+    size = document.entry_count() + document.candidate_count() + 1
+    if key is not None and size <= MAX_CACHED_SOURCE_ENTRIES:
+        with _SOURCE_CACHE_LOCK:
+            old = _SOURCE_CACHE.pop(key, None)
+            if old is not None:
+                _SOURCE_CACHE_SIZE["entries"] -= old[2]
+            _SOURCE_CACHE[key] = (document, tuple(skipped), size)
+            _SOURCE_CACHE_SIZE["entries"] += size
+            while (len(_SOURCE_CACHE) > MAX_CACHED_SOURCES
+                   or _SOURCE_CACHE_SIZE["entries"] > MAX_CACHED_SOURCE_ENTRIES):
+                _old_key, (_doc, _skipped, old_size) = _SOURCE_CACHE.popitem(last=False)
+                _SOURCE_CACHE_SIZE["entries"] -= old_size
+    return document
 
 
 @dataclass(frozen=True)
@@ -898,11 +1032,11 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
                           f"{p} ({d}): {relevant} relevant entries ({new} new)"))
 
     map_documents: List[Tuple[str, MapDocument]] = []
-    for path in iter_map_files(options.map_paths, sources.errors):
+    for path in iter_map_files(options.map_paths, sources.errors, wanted):
         _check_stop(should_stop)
         try:
             skipped: List[str] = []
-            map_documents.append((path, load_map_source(path, skipped)))
+            map_documents.append((path, _cached_map_source(path, skipped)))
             _warn_all(skipped, sources.errors)
         except (OSError, ParseError) as exc:
             sources.errors.append(f"{path}: {exc}")
@@ -1789,21 +1923,38 @@ def _still_attached(bv: Any, names: Sequence[str]) -> List[str]:
     return [name for name in names if name in current]
 
 
-def revert(bv: Any) -> RevertResult:
+def revert(bv: Any, *, should_stop: Optional[Callable[[], bool]] = None,
+           progress: Optional[Callable[[str], None]] = None) -> RevertResult:
     """Remove every rename (and the types, comments, tags and links added with it) recorded in the view.
 
     Symbols and types changed after the rename are left alone and reported.
     Type libraries attached while typing stay attached (the API offers no way
     to detach one) and are listed in ``RevertResult.libraries_kept``.
+
+    ``should_stop`` is polled before each record.  When it returns True the
+    revert ends there with ``cancelled`` set: what was done stays done (one
+    undo step), and the records not reached, the tags and the type-library
+    list stay stored, so a second revert finishes the job.  ``progress``
+    receives "reverting n of N" texts.  Without either, the hooks installed
+    with :func:`task_hooks` for ``bv`` are used.
     """
+    if should_stop is None and progress is None:
+        should_stop, progress = _task_hooks_of(bv)
     result = RevertResult()
     records = _load_records(bv)
     tags = _load_tag_addresses(bv)
     libraries = _load_libraries(bv)
+    result.total = len(records)
     if not records and not tags and not libraries:
         return result
     with _undo_group(bv):
-        for record in reversed(records):
+        for index, record in enumerate(reversed(records)):
+            if should_stop is not None and should_stop():
+                result.cancelled = True
+                break
+            if progress is not None and (index % 25 == 0 or index + 1 == len(records)):
+                progress(f"reverting {index + 1} of {len(records)} rename(s)")
+            result.attempted = index + 1
             try:
                 symbol = _current_user_symbol(bv, record)
                 if symbol is None:
@@ -1828,9 +1979,16 @@ def revert(bv: Any) -> RevertResult:
                         result.comments_removed += 1
             except Exception as exc:  # noqa: BLE001
                 result.errors.append(f"{record['new']} at {record['address']:#x}: {exc}")
-        result.tags_removed = _remove_tags(bv, tags, result.errors)
-        result.libraries_kept = _still_attached(bv, libraries)
-        _store_state(bv, renames=[], tags=[], type_libraries=[])
+        if result.cancelled:
+            if result.attempted:
+                # The records are reverted newest first, so the ones not reached are the oldest.
+                problem = _store_state(bv, renames=records[:len(records) - result.attempted])
+                if problem is not None:
+                    result.errors.append(problem)
+        else:
+            result.tags_removed = _remove_tags(bv, tags, result.errors)
+            result.libraries_kept = _still_attached(bv, libraries)
+            _store_state(bv, renames=[], tags=[], type_libraries=[])
     try:
         bv.update_analysis()
     except Exception:  # noqa: BLE001
@@ -1916,15 +2074,23 @@ def dll_pdb_status(dll_path: str) -> Tuple[int, Optional[CodeView], Optional[str
 
 
 def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = None,
-               should_stop: Optional[Callable[[], bool]] = None) -> ExportSummary:
+               should_stop: Optional[Callable[[], bool]] = None,
+               progress: Optional[Callable[[str], None]] = None) -> ExportSummary:
     """Write the ordinals of a DLL (optionally named further by its PDB), import library or .def as a map file.
 
     The PDB's GUID and age are checked before its public symbols are parsed;
     ``should_stop`` is polled while they are, and a stop raises
-    ``ParseError("cancelled")`` before anything is written.
+    ``ParseError("cancelled")`` before anything is written.  ``progress``
+    receives a text for each step (reading the file, reading the PDB,
+    writing the map).
     """
-    data = read_limited(source_path, MAX_DLL_BYTES)
+    def report(text: str) -> None:
+        if progress is not None:
+            progress(text)
+
     base = os.path.basename(source_path)
+    report(f"reading {base}")
+    data = read_limited(source_path, MAX_DLL_BYTES)
     pdb_used = ""
     unnamed = 0
     warnings: List[str] = []
@@ -1941,9 +2107,10 @@ def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = Non
             if not pdb_matches(codeview, identity):
                 raise ParseError(f"{os.path.basename(pdb_path)} does not belong to {base} (GUID/age "
                                  f"{identity.guid.hex.upper()}{identity.age:X}, expected {codeview.signature})")
+            pdb_name = os.path.basename(pdb_path)
+            report(f"reading the public symbols of {pdb_name}")
             pdb = read_pdb(pdb_data, should_stop=should_stop)
             del pdb_data
-            pdb_name = os.path.basename(pdb_path)
             if pdb.truncated_at is not None:
                 warnings.append(f"{pdb_name}: malformed symbol record at offset {pdb.truncated_at}; it holds at least "
                                 f"{len(pdb.publics)} public symbol(s), those after the damage were not read")
@@ -1963,6 +2130,7 @@ def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = Non
         document = MapDocument.create(document.tables, f"exported by Ordinal Resolver from {base}")
     else:
         raise ParseError(f"{base} is neither a PE image, an import library nor a module-definition file")
+    report(f"writing {os.path.basename(out_path)}")
     save_map_file(out_path, document)
     _warn_all(warnings)
     return ExportSummary(out_path, tuple(t.module for t in document.tables), tuple(t.arch for t in document.tables),

@@ -47,7 +47,8 @@ Where the output goes:
   disagree, and names Binary Ninja assigned that disagree with your ordinal
   maps. Each table shows at most 2,000 rows (200 for the disagreeing
   sources) and says how many more there are; the plain-text form of the
-  report lists them all.
+  report lists them all. When the view's raw file cannot be read for its
+  import tables, the report says so and why (see *Limitations*).
 - **The Tags pane**: every import that stays unresolved gets an
   *Unresolved Ordinal Import* tag at its IAT slot, with the reason, so the
   leftovers form a work list. A later run replaces these tags when they
@@ -113,8 +114,8 @@ All commands are under **Plugins > Ordinal Resolver**.
 | Resolve Ordinal Imports | Rename placeholders using the configured maps, import libraries, `.def` files and DLLs (runs in the background, can be cancelled; cancelling before the rename step changes nothing). |
 | Resolve Ordinal Imports Using DLL... | The same, but the DLL, import library or `.def` file you choose comes first. A DLL of another architecture than the view needs your confirmation; a file whose module name the view does not import asks which imported module it stands for. The chosen file is read in the background. |
 | Preview Ordinal Imports | Report what would be renamed, without changing the view, then offer to apply it. |
-| Revert Resolved Names | After a confirmation, restore every placeholder this plugin renamed, put back the data-variable types the renames replaced, and remove its comments and tags. Names and types you changed since are left alone, and the revert report says which. Type libraries attached for typing stay attached (see *Limitations*); the revert report names them. |
-| Export Ordinal Map From DLL or Import Library... | Save the ordinals of a DLL, an import library or a `.def` file as a map file and offer to add it to *Extra ordinal maps*. For a DLL with ordinal-only exports, a matching PDB next to it is used, or you are asked for one (GUID and age are checked). Runs in the background after you pick the file. |
+| Revert Resolved Names | After a confirmation, restore every placeholder this plugin renamed, put back the data-variable types the renames replaced, and remove its comments and tags. Names and types you changed since are left alone, and the revert report says which. Runs in the background with progress and can be cancelled between renames: what was reverted stays reverted (one undo step), and the rest stays recorded, so running it again finishes the job. Type libraries attached for typing stay attached (see *Limitations*); the revert report names them. |
+| Export Ordinal Map From DLL or Import Library... | Save the ordinals of a DLL, an import library or a `.def` file as a map file and offer to add it to *Extra ordinal maps*. For a DLL with ordinal-only exports, a matching PDB next to it is used, or you are asked for one (GUID and age are checked). Runs in the background after you pick the file and shows each step as its progress. |
 
 The first four commands are offered for PE views, one at a time per view.
 
@@ -135,7 +136,11 @@ The sources are tried in this order; the first one that knows a
    listed.
 
 When a lower-precedence source names an ordinal differently, the report lists
-the disagreement under *Sources disagree*. After the merge, *Module aliases*
+the disagreement under *Sources disagree*. This includes folded-code ordinals:
+two different candidate lists, or a name that is not among another source's
+candidates (a list is shown as its names joined by `|`). Files of *Extra
+ordinal maps* are parsed once and kept in memory while they are unchanged
+(same size and modification time), so later runs do not read them again. After the merge, *Module aliases*
 (`ws2_32_old=ws2_32`) let a renamed DLL use the maps of the DLL it is a copy
 of, and ordinal-only exports forwarded by ordinal (`WS2_32.#23`) are named
 through the target module's map.
@@ -176,7 +181,9 @@ them. The plugin reads such files from your own installation instead:
   Visual C++ MFC libraries record the ordinal of every function that is
   imported by ordinal; these ordinals are fixed when the DLL is built. Add the
   `.lib` files you need to *Extra ordinal maps*, or a folder that holds
-  copies of them (at most 256 map files are read from one folder).
+  copies of them (at most 256 map files are read from one folder; files
+  named after a module the view imports, such as `WS2_32.Lib`, are read
+  first).
 - **Module-definition files** with `name @ordinal` exports.
 - **DLLs**, through *DLL search paths*, *Search next to the binary* or
   *Resolve Ordinal Imports Using DLL...*: their named exports, which are right
@@ -244,7 +251,7 @@ The settings are in the *Ordinal Resolver* group (`Settings > Ordinal Resolver`)
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `ordinal_resolver.mapPaths` | `[]` | *Extra ordinal maps*: map files, `.lib` and `.def` files, or directories of them (up to 256 files per directory; the report warns when more are present). |
+| `ordinal_resolver.mapPaths` | `[]` | *Extra ordinal maps*: map files, `.lib` and `.def` files, or directories of them (up to 256 files per directory, those named after an imported module first; the report warns when more are present). |
 | `ordinal_resolver.dllSearchPaths` | `[]` | *DLL search paths*: directories searched for the DLL of each imported module. The report notes directories that do not exist and modules whose DLL was not found. |
 | `ordinal_resolver.searchNextToBinary` | `false` | *Search next to the binary*: also search the analysed file's directory and its Binary Ninja project. |
 | `ordinal_resolver.moduleAliases` | `[]` | *Module aliases*: `alias=module` entries for renamed copies of a DLL. |
@@ -281,7 +288,8 @@ folder. It writes only the map files you save with the export command.
   *Extra ordinal maps* (nothing is checked when that setting is empty); it is
   renamed only with *Rename mismatched names*. The check needs the view's raw
   file (a database keeps it); without one, or for a file larger than
-  512 MiB, only an IAT slot without a relocation is trusted, so such imports
+  512 MiB (the report notes why), only an IAT slot without a relocation is
+  trusted, so such imports
   are usually not checked.
 - A platform type library attached to type a renamed import stays attached
   after *Revert Resolved Names*: the Binary Ninja 6.0 API offers no way to
@@ -295,8 +303,9 @@ folder. It writes only the map files you save with the export command.
 - DLLs are looked up for at most 1,024 imported modules per run (in
   alphabetical order; the report notes it). Map files still cover every
   module. At most 256 map files are read from one directory of
-  *Extra ordinal maps* (in alphabetical order; the report warns about the
-  rest).
+  *Extra ordinal maps*: first the files named after a module the view
+  imports (`kernel32.lib` for `KERNEL32.dll`), then the others in
+  case-insensitive alphabetical order; the report warns about the rest.
 - The Binary Ninja side is tested against a stand-in for the Binary Ninja
   API. Its signatures, properties and enum values, and the `aliases` settings
   property, are checked against the Binary Ninja 6.0 Python sources when

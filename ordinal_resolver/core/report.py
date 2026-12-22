@@ -404,6 +404,10 @@ def plan_text(plan: RenamePlan, *, title: str = "Ordinal Resolver", applied: Opt
 
 
 def _revert_summary(result: RevertResult) -> str:
+    if result.cancelled:
+        return (f"Cancelled after {result.attempted} of {result.total} recorded rename(s): restored "
+                f"{result.restored} placeholder name(s). The rest and the tags are still recorded; run Revert "
+                f"Resolved Names again to finish.")
     if not result.records and not result.errors:
         return "Nothing to revert: Ordinal Resolver has not renamed anything in this view."
     return f"Restored {result.restored} placeholder name(s)."

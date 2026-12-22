@@ -29,8 +29,18 @@ def _sample_map(tmp_path_factory):
     return sample_maps.write(tmp_path_factory.mktemp("sample-map"))
 
 
+def _clear_map_source_caches():
+    """Forget map sources parsed by an earlier test (the adapter keeps them between runs)."""
+    for name, module in list(sys.modules.items()):
+        clear = getattr(module, "clear_source_cache", None)
+        if name.endswith("bn_adapter") and callable(clear):
+            clear()
+
+
 @pytest.fixture(autouse=True)
 def _reset_fake_binaryninja():
     binaryninja._reset_all()
+    _clear_map_source_caches()
     yield
     binaryninja._reset_all()
+    _clear_map_source_caches()

@@ -416,17 +416,24 @@ class ResolveTask(bn.BackgroundTaskThread):
 
 
 class RevertTask(bn.BackgroundTaskThread):
-    """Revert every recorded rename of one view in the background and report what happened."""
+    """Revert every recorded rename of one view in the background and report what happened.
+
+    It can be cancelled between records; the records not reached stay recorded (see :func:`adapter.revert`).
+    """
 
     def __init__(self, bv: Any) -> None:
-        super().__init__(f"{MENU}: reverting resolved names", False)
+        super().__init__(f"{MENU}: reverting resolved names", True)
         self.bv = bv
         self.result: Optional[adapter.RevertResult] = None
         self.report: Optional[str] = None
 
+    def _set_progress(self, text: str) -> None:
+        self.progress = f"{MENU}: {text}"
+
     def run(self) -> None:
         try:
-            self.result = adapter.revert(self.bv)
+            with adapter.task_hooks(self.bv, lambda: bool(self.cancelled), self._set_progress):
+                self.result = adapter.revert(self.bv)
         except Exception:  # noqa: BLE001
             _failed("reverting resolved names")
             return
@@ -436,6 +443,9 @@ class RevertTask(bn.BackgroundTaskThread):
         for error in result.errors:
             adapter.log("warn", error)
         text = f"restored {result.restored} placeholder name(s)"
+        if result.cancelled:
+            text += (f" (cancelled after {result.attempted} of {result.total}; the rest stay recorded, revert "
+                     f"again to finish)")
         if result.changed:
             text += f"; {result.changed} left alone because they were renamed again since"
         if result.missing:
@@ -540,7 +550,8 @@ class ExportTask(bn.BackgroundTaskThread):
 
     Reading the file (and the PDB next to a DLL) and writing the map happen
     here, not on the UI thread; ``summary`` holds what was written.  It can
-    be cancelled while the PDB's public symbols are read.
+    be cancelled while the PDB's public symbols are read, and shows each step
+    as its progress text.
     """
 
     def __init__(self, source: str) -> None:
@@ -548,9 +559,13 @@ class ExportTask(bn.BackgroundTaskThread):
         self.source = source
         self.summary: Optional[adapter.ExportSummary] = None
 
+    def _set_progress(self, text: str) -> None:
+        self.progress = f"{MENU}: {text}"
+
     def run(self) -> None:
         try:
-            self.summary = _export(self.source, should_stop=lambda: bool(self.cancelled))
+            self.summary = _export(self.source, should_stop=lambda: bool(self.cancelled),
+                                   progress=self._set_progress)
         except Exception:  # noqa: BLE001 - report instead of dying silently in a worker thread
             _failed("exporting an ordinal map")
 
@@ -566,7 +581,8 @@ def export_map_command(bv: Any) -> Optional[ExportTask]:
     return task
 
 
-def _export(source: str, should_stop: Optional[Callable[[], bool]] = None) -> Optional[adapter.ExportSummary]:
+def _export(source: str, should_stop: Optional[Callable[[], bool]] = None,
+            progress: Optional[Callable[[str], None]] = None) -> Optional[adapter.ExportSummary]:
     """The body of :class:`ExportTask`: PDB lookup and question, save dialog, export and the closing message."""
     name = os.path.basename(source)
     pdb: Optional[str] = None
@@ -585,7 +601,7 @@ def _export(source: str, should_stop: Optional[Callable[[], bool]] = None) -> Op
         return None
     out = os.fspath(out)
     try:
-        summary = adapter.export_map(source, out, pdb_path=pdb, should_stop=should_stop)
+        summary = adapter.export_map(source, out, pdb_path=pdb, should_stop=should_stop, progress=progress)
     except (OSError, ParseError) as exc:
         if should_stop is not None and should_stop():
             adapter.log("info", f"exporting an ordinal map from {source} was cancelled; nothing was written")
