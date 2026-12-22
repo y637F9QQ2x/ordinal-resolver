@@ -12,7 +12,7 @@ Reading the files is up to the caller (:mod:`ordinal_resolver.map_files`).
 from __future__ import annotations
 
 import os
-from typing import Union
+from typing import Dict, List, Optional, Union
 
 from .byte_reader import BytesLike
 from .errors import ParseError
@@ -41,13 +41,19 @@ def source_kind(path: Union[str, "os.PathLike[str]"]) -> str:
     return "map"
 
 
-def map_source_from_bytes(name: str, data: BytesLike) -> MapDocument:
+def map_source_from_bytes(name: str, data: BytesLike, warnings: Optional[List[str]] = None) -> MapDocument:
     """The ordinal tables of a map, import library or module-definition file named ``name`` (a base name).
 
-    Raises ParseError for malformed or unsupported content.
+    Raises ParseError for malformed or unsupported content.  When
+    ``warnings`` is given, a message is appended to it for each kind of
+    import-by-ordinal object of an import library that was skipped.
     """
     if is_import_library(data):
-        tables = tables_from_import_library(data, f"import library {name}")
+        skipped: Dict[str, int] = {}
+        tables = tables_from_import_library(data, f"import library {name}", skipped)
+        if warnings is not None:
+            for reason, count in sorted(skipped.items()):
+                warnings.append(f"{name}: {count} import-by-ordinal object(s) skipped ({reason})")
         return MapDocument.create(tables, f"import-by-ordinal entries of {name}")
     if bytes(data[:2]) == b"MZ":
         raise ParseError("this is a PE image, not a map: add its directory to 'DLL search paths' or use "

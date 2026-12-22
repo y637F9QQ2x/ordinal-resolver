@@ -1,5 +1,6 @@
 """Naming ordinal-only exports from a program database (core.pdb)."""
 
+import os
 import random
 import struct
 import time
@@ -10,7 +11,7 @@ import pytest
 
 from ordinal_resolver.core import pdb as pdb_module
 from ordinal_resolver.core.errors import ParseError
-from ordinal_resolver.core.ordinal_map import MapTable, table_from_export_directory
+from ordinal_resolver.core.ordinal_map import MAX_CANDIDATES, MapTable, table_from_export_directory
 from ordinal_resolver.core.pdb import (
     S_PUB32,
     CodeView,
@@ -382,7 +383,9 @@ def test_overlapping_public_records_make_no_publics():
     data = _database(b"\x02\x00\x0e\x11" * (BIG // 4))
     began = time.perf_counter()
     assert read_pdb(data).publics == ()
-    assert time.perf_counter() - began < 30  # catches an algorithmic regression only, not a benchmark
+    elapsed = time.perf_counter() - began
+    if os.environ.get("ORDINAL_RESOLVER_PERF"):  # clock budgets are opt-in: shared CI runners vary too much
+        assert elapsed < 30  # catches an algorithmic regression only, not a benchmark
     smaller = _database(b"\x02\x00\x0e\x11" * (BIG // 64))  # tracing every allocation slows the loop down
     info, peak = _peak(read_pdb, smaller)
     assert info.publics == () and peak < 3 * len(smaller) + (1 << 20)
@@ -398,6 +401,38 @@ def test_public_records_are_read_inside_their_own_bounds():
     unterminated = struct.pack("<HHIIH", 14, S_PUB32, 1, 0x40, 1) + b"ab"
     with pytest.raises(ParseError, match="public name"):
         read_pdb(_database(good + unterminated + END))
+
+
+def test_a_malformed_symbol_record_marks_the_read_as_truncated():
+    good = public("_good", 1, 0x10)
+    later = public("_later", 1, 0x20)
+    complete = read_pdb(_database(good + later + END))
+    assert complete.truncated_at is None and len(complete.publics) == 2
+    # A record shorter than its kind field, and one running past the stream, both end the read there.
+    past_the_end = struct.pack("<HHIIH", 400, S_PUB32, 1, 0x30, 1) + b"late\0"
+    for records in (good + struct.pack("<HH", 1, S_PUB32) + later + END, good + past_the_end + later + END):
+        info = read_pdb(_database(records))
+        assert info.publics == (PublicSymbol("_good", 0x1010, True),)
+        assert info.truncated_at == len(good)
+    assert PdbInfo(GUID, 1, 1, ()).truncated_at is None  # the identity-only form needs no value
+
+
+def test_ordinals_with_too_many_folded_symbols_are_reported():
+    built = build_pe([named(1, "Named"), Export(2, rva=TEXT_RVA + 0x10), Export(3, rva=TEXT_RVA + 0x20)])
+    directory = parse_export_directory(built.data)
+    many = [PublicSymbol(f"f{i}", TEXT_RVA + 0x10, True) for i in range(MAX_CANDIDATES + 5)]
+    few = [PublicSymbol("a", TEXT_RVA + 0x20, True), PublicSymbol("b", TEXT_RVA + 0x20, True)]
+    over_cap = {}
+    names, candidates = name_ordinal_only_exports(directory, many + few, over_cap)
+    assert names == {} and candidates == {3: ("a", "b")}
+    assert over_cap == {2: MAX_CANDIDATES + 1}  # collection stops one past the cap: "at least 65"
+    assert name_ordinal_only_exports(directory, many + few) == (names, candidates)  # the argument is optional
+    info = PdbInfo(GUID, 1, 1, tuple(many + few))
+    table = table_from_export_directory(directory, "vendor")
+    over_cap = {}
+    extended = table_with_pdb(table, directory, info, over_cap=over_cap)
+    assert over_cap == {2: MAX_CANDIDATES + 1} and 2 not in extended.as_dict()
+    assert dict(extended.candidates) == {3: ("a", "b")}
 
 
 def test_the_number_of_publics_is_capped(monkeypatch):

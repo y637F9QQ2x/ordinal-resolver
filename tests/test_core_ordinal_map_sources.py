@@ -190,6 +190,21 @@ def test_document_ordinal_map_carries_candidates_by_architecture():
     assert neutral.candidates("mfc42", 5) == ("AnyA", "AnyB") and neutral.candidates("mfc42", 6) == ("SixA", "SixB")
 
 
+def test_architecture_candidates_win_over_an_any_name():
+    # The x86 table folds ordinal 5; the "any" table's plain name for it must not be used on x86.
+    document = MapDocument.create([
+        MapTable.create("mfc42", "any", {5: "AnyName", 7: "Seven"}),
+        MapTable.create("mfc42", "x86", {}, candidates={5: ["X86A", "X86B"]}),
+    ])
+    x86 = document.ordinal_map("x86", origin="vendor.lib")
+    assert x86.lookup("mfc42", 5) is None and x86.candidates("mfc42", 5) == ("X86A", "X86B")
+    assert x86.lookup("mfc42", 7) == "Seven"
+    # Other architectures (and none) still get the "any" name.
+    for arch in ("x86_64", ""):
+        other = document.ordinal_map(arch)
+        assert other.lookup("mfc42", 5) == "AnyName" and other.candidates("mfc42", 5) == ()
+
+
 def test_merged_documents_keep_candidates_without_a_name():
     first = MapDocument.create([MapTable.create("m", "any", {1: "One"}, candidates={2: ["A", "B"]})])
     second = MapDocument.create([MapTable.create("m", "any", {2: "Two"}, candidates={3: ["C", "D"]})])

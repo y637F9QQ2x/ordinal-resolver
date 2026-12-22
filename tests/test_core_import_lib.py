@@ -53,6 +53,26 @@ def test_tables_grouped_by_dll_and_architecture():
     ]
 
 
+def test_skipped_import_by_ordinal_objects_are_counted_by_reason():
+    library = archive(
+        member(b"ws2_32.dll/", short_import(I386, "_send@16", "WS2_32.dll", 19, 0)),
+        member(b"ws2_32.dll/", short_import(0xA641, "ec_only", "WS2_32.dll", 20, 0)),
+        member(b"odd/", short_import(0x1234, "f", "ODD.dll", 1, 0)),
+        member(b"odd/", short_import(0x1234, "g", "ODD.dll", 2, 0)),
+        member(b"bad/", short_import(I386, "_ok@4", "   ", 3, 0)),  # no usable DLL name
+        member(b"bad/", short_import(I386, "_bad\x01name", "BAD.dll", 4, 0)),  # not a symbol name
+        member(b"ws2_32.dll/", short_import(I386, "_socket@12", "WS2_32.dll", 23, 3)),  # by name: not counted
+    )
+    skipped = {}
+    tables = tables_from_import_library(library, "x.lib", skipped)
+    assert [(t.module, t.as_dict()) for t in tables] == [("ws2_32", {19: "send"})]
+    assert skipped == {"ARM64EC object": 1, "unknown machine": 2, "unusable DLL name": 1, "invalid symbol name": 1}
+    assert tables_from_import_library(library, "x.lib") == tables  # the counter is optional
+    full = {}
+    tables_from_import_library(sample_library(), "x.lib", full)
+    assert full == {"ARM64EC object": 2, "unknown machine": 1}
+
+
 def test_ordinal_imports_lists_every_name():
     assert ordinal_imports(sample_library())[I386] == {19: ["send", "sendto"], 23: ["socket"]}
     entries = list(iter_import_library(sample_library()))

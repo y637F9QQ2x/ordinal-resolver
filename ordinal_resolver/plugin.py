@@ -523,9 +523,14 @@ def _export_message(summary: adapter.ExportSummary) -> Tuple[str, Any]:
         text += "." if summary.pdb else " (export again and choose the DLL's PDB to name them)."
     if any(arch != "any" for arch in summary.arches):
         text += " The map applies only to views of that architecture."
+    if summary.warnings:
+        text += (f" Warning: {len(summary.warnings)} problem(s) while reading, so some ordinals may be missing:\n"
+                 + "\n".join(summary.warnings))
     if summary.entries == 0:
         text += (" Warning: the map is empty. Ordinal-only exports need an import library (.lib) or the DLL's "
                  "PDB to be named.")
+        return text, bn.MessageBoxIcon.WarningIcon
+    if summary.warnings:
         return text, bn.MessageBoxIcon.WarningIcon
     return text, bn.MessageBoxIcon.InformationIcon
 

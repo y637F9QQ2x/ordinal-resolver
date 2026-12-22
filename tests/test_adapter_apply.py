@@ -739,6 +739,32 @@ def test_unreadable_parent_views_fall_back(monkeypatch):
     assert adapter.import_slots(NoParent()) is None
 
 
+def test_damaged_import_descriptors_are_logged_and_reported():
+    from pe_synth import rva_to_file_offset
+
+    built = build_importer([Slot("WS2_32.dll", IAT - BASE, 115), Slot("BROKEN.dll", IAT - BASE + 8, 7)],
+                           image_base=BASE)
+    raw = bytearray(built.data)
+    # Descriptor 1's DLL name points far outside the image: that descriptor's slots cannot be read.
+    struct.pack_into("<I", raw, rva_to_file_offset(built.offsets["import_descriptors"]) + 20 + 12, 0x7FFF0000)
+    bv = bn.BinaryView(b"\0" * 0x8000, start=BASE, raw=bytes(raw))
+    bv.add_auto_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, IAT, "WSAStartupFromOtherBuild",
+                                 namespace="WS2_32", ordinal=115))
+    bn.LOG.clear()
+    warnings = []
+    slots = adapter.import_slots(bv, warnings)
+    assert slots[IAT].ordinal == 115 and IAT + 8 not in slots
+    assert len(warnings) == 1 and "import descriptor 1" in warnings[0]
+    assert ("warn", warnings[0], adapter.LOGGER) in bn.LOG
+    assert adapter.import_slots(bv)[IAT].ordinal == 115  # the list is optional; the warning is still logged
+    outcome = adapter.resolve_view(bv, options(), dry_run=True)
+    assert outcome.sources.errors[0] == warnings[0]
+    assert len(outcome.plan.mismatches) == 1  # the readable descriptor is still checked
+    clean = []
+    adapter.import_slots(by_ordinal_view("x", 115), clean)
+    assert clean == []
+
+
 def test_image_base_falls_back_to_start_and_the_file():
     class Rebased:
         @property
@@ -951,6 +977,48 @@ def test_export_import_libraries_def_files_and_others(tmp_path):
     other.write_bytes(b"hello")
     with pytest.raises(ParseError, match="neither a PE image, an import library nor a module-definition file"):
         adapter.export_map(str(other), str(tmp_path / "x.json"))
+
+
+def test_export_reports_damaged_export_tables(tmp_path):
+    built = build_pe([named(1, "Alpha"), named(2, "Beta")], dll_name="vendor.dll")
+    dll = tmp_path / "vendor.dll"
+    dll.write_bytes(built.patched("name_pointers", "<I", 0x7FFF0000))  # name #0 ("Alpha") cannot be read
+    bn.LOG.clear()
+    summary = adapter.export_map(str(dll), str(tmp_path / "out.json"))
+    assert summary.entries == 1 and len(summary.warnings) == 1
+    assert summary.warnings[0].startswith("vendor.dll: name #0 unreadable")
+    assert ("warn", summary.warnings[0], adapter.LOGGER) in bn.LOG
+    intact = tmp_path / "intact.dll"
+    intact.write_bytes(built.data)
+    assert adapter.export_map(str(intact), str(tmp_path / "intact.json")).warnings == ()
+
+
+def test_export_reports_a_truncated_pdb_and_capped_candidates(tmp_path, monkeypatch):
+    from ordinal_resolver.core import pdb as pdb_module
+
+    dll, _pdb = vendor(tmp_path)
+    folded = [public(f"_F{i}", 1, 0x20) for i in range(3)]  # ordinal 3's code
+    malformed = struct.pack("<HH", 1, 0x110E)  # shorter than its own kind field: the read stops here
+    pdb = build_pdb([public("_Two@0", 1, 0x10)] + folded + [malformed, public("_Lost", 1, 0x30)],
+                    sections=(TEXT_RVA, 0x2000))
+    (tmp_path / "vendor.pdb").write_bytes(pdb)
+    monkeypatch.setattr(pdb_module, "MAX_CANDIDATES", 2)  # so three folded names exceed the cap
+    bn.LOG.clear()
+    summary = adapter.export_map(dll, str(tmp_path / "out.json"), pdb_path=str(tmp_path / "vendor.pdb"))
+    assert summary.entries == 3 and summary.unnamed == 1  # ordinal 3: too many folded names
+    truncated, capped = summary.warnings
+    assert "malformed symbol record at offset" in truncated and "at least 4 public symbol(s)" in truncated
+    assert "ordinal 3 has at least 3 folded public symbols" in capped and "not recorded" in capped
+    assert all(("warn", text, adapter.LOGGER) in bn.LOG for text in summary.warnings)
+
+
+def test_export_reports_skipped_import_library_objects(tmp_path):
+    library = tmp_path / "vendor.lib"
+    library.write_bytes(archive(member(b"v/", short_import(0x14C, "_VendorInit@0", "VENDOR.dll", 1, 0)),
+                                member(b"o/", short_import(0x1234, "f", "ODD.dll", 2, 0))))
+    summary = adapter.export_map(str(library), str(tmp_path / "vendor.json"))
+    assert summary.entries == 1
+    assert summary.warnings == ("vendor.lib: 1 import-by-ordinal object(s) skipped (unknown machine)",)
 
 
 def test_unnamed_exports_count():

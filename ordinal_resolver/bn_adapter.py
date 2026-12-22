@@ -26,6 +26,7 @@ from .core.import_lib import is_import_library
 from .core.map_sources import SOURCE_SUFFIXES, source_kind
 from .core.names import PE_EXTENSIONS, loader_raw_name, normalize_arch, normalize_module_name
 from .core.ordinal_map import (
+    MAX_CANDIDATES,
     Conflict,
     MapDocument,
     OrdinalMap,
@@ -128,6 +129,14 @@ _DATA_KINDS = ("ImportAddressSymbol", "ExternalSymbol")
 def log(level: str, text: str) -> None:
     writer = {"debug": bn.log_debug, "info": bn.log_info, "warn": bn.log_warn, "error": bn.log_error}[level]
     writer(text, LOGGER)
+
+
+def _warn_all(warnings: Sequence[str], sink: Optional[List[str]] = None) -> None:
+    """Log each of ``warnings`` (data a parser dropped) at warn level and append it to ``sink``."""
+    for text in warnings:
+        log("warn", text)
+        if sink is not None:
+            sink.append(text)
 
 
 @dataclass(frozen=True)
@@ -371,13 +380,15 @@ def _image_base(bv: Any, fallback: int) -> int:
     return fallback
 
 
-def import_slots(bv: Any) -> Optional[Dict[int, ImportThunk]]:
+def import_slots(bv: Any, warnings: Optional[List[str]] = None) -> Optional[Dict[int, ImportThunk]]:
     """``IAT slot address -> thunk`` from the import tables of the file the view was loaded from.
 
     The PE loader relocates every IAT slot, so the view itself reads the
     address of the extern symbol there; the file (the view's Raw parent)
     still holds the import lookup tables.  None when there is no parent view
-    or it is not a readable PE file.
+    or it is not a readable PE file.  What the import-table parser skipped
+    (damaged descriptors, caps) is logged at warn level and appended to
+    ``warnings``.
     """
     try:
         parent = bv.parent_view
@@ -407,6 +418,7 @@ def import_slots(bv: Any) -> Optional[Dict[int, ImportThunk]]:
     except ParseError as exc:
         log("debug", f"import tables not read: {exc}")
         return None
+    _warn_all([f"import tables of the view's file: {w}" for w in table.warnings], warnings)
     base = _image_base(bv, table.image_base)
     return {base + rva: thunk for rva, thunk in table.by_rva().items()}
 
@@ -456,11 +468,12 @@ def _confirmed_by_ordinal(bv: Any, info: ImportSymbol,
     return ImportSymbol(info.name, info.address, info.module_hint or thunk.module, thunk.ordinal, info.kind, True)
 
 
-def collect_import_symbols(bv: Any) -> List[ViewSymbol]:
+def collect_import_symbols(bv: Any, warnings: Optional[List[str]] = None) -> List[ViewSymbol]:
     """Every symbol of a ``PLACEHOLDER_SYMBOL_TYPES`` kind, sorted by (address, kind, name).
 
     ``ImportSymbol.by_ordinal`` is set for the symbols of an import that the
-    file's import table (see :func:`import_slots`) says is made by ordinal.
+    file's import table (see :func:`import_slots`, which also fills
+    ``warnings``) says is made by ordinal.
     """
     special = _special_namespaces(bv)
     libraries = _external_library_mapping(bv)
@@ -487,7 +500,7 @@ def collect_import_symbols(bv: Any) -> List[ViewSymbol]:
             if key not in result:
                 result[key] = ImportSymbol(name, address, hint, ordinal, kind)
                 symbols[key] = symbol
-    slots = import_slots(bv) if any(i.kind == "ImportAddressSymbol" for i in result.values()) else None
+    slots = import_slots(bv, warnings) if any(i.kind == "ImportAddressSymbol" for i in result.values()) else None
     confirmed = set()
     for key, info in list(result.items()):
         if info.kind != "ImportAddressSymbol":
@@ -623,9 +636,18 @@ class DllInfo:
         return self.directory.arch
 
 
+def _dll_warnings(path: str, directory: ExportDirectory) -> Tuple[str, ...]:
+    """What the export-directory parser dropped from the DLL at ``path``, one message each."""
+    return tuple(f"{path}: {warning}" for warning in directory.warnings)
+
+
 def inspect_dll(path: str, extra_modules: Sequence[str] = ()) -> DllInfo:
-    """Read a DLL; it answers to its file name, its export-directory name and ``extra_modules``."""
+    """Read a DLL; it answers to its file name, its export-directory name and ``extra_modules``.
+
+    What the export-directory parser dropped (``directory.warnings``) is logged at warn level.
+    """
     directory = parse_export_directory(read_limited(path, MAX_DLL_BYTES))
+    _warn_all(_dll_warnings(path, directory))
     modules: List[str] = []
     for module in [os.path.basename(path), directory.dll_name or ""] + list(extra_modules):
         normalized = normalize_module_name(module)
@@ -648,6 +670,8 @@ class _DllExports:
     ordinals: Tuple[Tuple[int, str], ...]
     by_ordinal: Dict[int, Forwarder]
     forwarded: int
+    #: What the export-directory parser dropped (see :func:`inspect_dll`), for the run's problems.
+    warnings: Tuple[str, ...] = ()
 
 
 def _dll_exports(info: DllInfo) -> _DllExports:
@@ -655,7 +679,7 @@ def _dll_exports(info: DllInfo) -> _DllExports:
     plain = table_from_export_directory(info.directory, module, forwarders=False)
     table = table_from_export_directory(info.directory, module)
     return _DllExports(info.path, info.arch, info.modules, table.ordinals, ordinal_forwarders(info.directory),
-                       len(table) - len(plain))
+                       len(table) - len(plain), _dll_warnings(info.path, info.directory))
 
 
 def _exports_map(exports: _DllExports, origin: str, wanted: Optional[Set[str]] = None,
@@ -776,6 +800,7 @@ def _chosen_source(path: str, dll_module: str, arch: str, wanted: Set[str], allo
     try:
         if _head(path)[:2] == b"MZ":
             info = inspect_dll(path, extra)
+            sources.errors.extend(_dll_warnings(path, info.directory))
             if _arch_mismatch(info.arch, arch):
                 if not allow_arch_mismatch:
                     sources.errors.append(_mismatch_text(path, info.arch, arch))
@@ -791,7 +816,9 @@ def _chosen_source(path: str, dll_module: str, arch: str, wanted: Set[str], allo
             if forwarded:
                 detail += f"; {forwarded} ordinal-only forwarder(s) named after their target"
             return part, pending, detail
-        document = load_map_source(path)
+        skipped: List[str] = []
+        document = load_map_source(path, skipped)
+        _warn_all(skipped, sources.errors)
         part = document.ordinal_map(arch, None, origin=path)
         modules = document.modules()
         if dll_module and len(modules) == 1:
@@ -874,7 +901,9 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
     for path in iter_map_files(options.map_paths, sources.errors):
         _check_stop(should_stop)
         try:
-            map_documents.append((path, load_map_source(path)))
+            skipped: List[str] = []
+            map_documents.append((path, load_map_source(path, skipped)))
+            _warn_all(skipped, sources.errors)
         except (OSError, ParseError) as exc:
             sources.errors.append(f"{path}: {exc}")
 
@@ -886,6 +915,7 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
     notes: List[str] = []
     cache: Dict[str, Optional[_DllExports]] = {}  # never the export directories: they can be ~11 MB each
     listings: Dict[str, Dict[str, Tuple[str, str]]] = {}
+    reported: Set[str] = set()
     dll_modules = sorted(wanted)
     if len(dll_modules) > MAX_DLL_MODULES:
         notes.append(f"{len(dll_modules)} modules to name; DLLs were looked up for the first {MAX_DLL_MODULES} "
@@ -917,6 +947,9 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
                 searched = ", ".join(d.strip() for d in options.dll_search_paths if isinstance(d, str) and d.strip())
                 notes.append(f"{names} not found (for {arch or 'this architecture'}) in: {searched}")
             continue
+        if used.path not in reported:  # logged when inspected; listed once per run however many modules use it
+            reported.add(used.path)
+            sources.errors.extend(used.warnings)
         info = _DllExports(used.path, used.arch, tuple(dict.fromkeys(used.modules + (module,))), used.ordinals,
                            used.by_ordinal, used.forwarded)
         part, part_pending, forwarded = _exports_map(info, used.path, wanted)
@@ -1618,7 +1651,8 @@ def resolve_view(bv: Any, options: Options, *, dll_path: Optional[str] = None, d
         return Outcome(RenamePlan((), (), 0), MapSources(), None, 0, cancelled=True)
 
     report("collecting import symbols")
-    view_symbols = collect_import_symbols(bv)
+    import_warnings: List[str] = []
+    view_symbols = collect_import_symbols(bv, import_warnings)
     if stopped():
         return cancelled()
     records = _load_records(bv)
@@ -1640,6 +1674,7 @@ def resolve_view(bv: Any, options: Options, *, dll_path: Optional[str] = None, d
                             should_stop=should_stop)
     except _Cancelled:
         return cancelled()
+    sources.errors[:0] = import_warnings  # damaged import tables: some by-ordinal checks were not possible
     if stopped():
         return cancelled()
     plan = build_plan(infos, sources.maps, verify=sources.verify, rename_mismatched=options.rename_mismatched,
@@ -1817,6 +1852,8 @@ class ExportSummary:
     candidates: int
     pdb: str = ""  #: the program database used to name ordinal-only exports
     unnamed: int = 0  #: ordinal-only exports that stayed without a name
+    #: Data that could not be read (damaged tables, a truncated PDB, capped candidates); also logged at warn level.
+    warnings: Tuple[str, ...] = ()
 
 
 def _pdb_identity(data: bytes) -> PdbInfo:
@@ -1890,8 +1927,10 @@ def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = Non
     base = os.path.basename(source_path)
     pdb_used = ""
     unnamed = 0
+    warnings: List[str] = []
     if data[:2] == b"MZ":
         directory = parse_export_directory(data)
+        warnings += _dll_warnings(base, directory)
         table = table_from_export_directory(directory, base, source=f"named exports of {base}")
         if pdb_path:
             codeview = read_codeview(data)
@@ -1904,19 +1943,30 @@ def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = Non
                                  f"{identity.guid.hex.upper()}{identity.age:X}, expected {codeview.signature})")
             pdb = read_pdb(pdb_data, should_stop=should_stop)
             del pdb_data
-            table = table_with_pdb(table, directory, pdb, f"exports of {base} named with {os.path.basename(pdb_path)}")
+            pdb_name = os.path.basename(pdb_path)
+            if pdb.truncated_at is not None:
+                warnings.append(f"{pdb_name}: malformed symbol record at offset {pdb.truncated_at}; it holds at least "
+                                f"{len(pdb.publics)} public symbol(s), those after the damage were not read")
+            over_cap: Dict[int, int] = {}
+            table = table_with_pdb(table, directory, pdb, f"exports of {base} named with {pdb_name}", over_cap)
+            kept = {ordinal for ordinal, _name in table.ordinals}
+            for ordinal, count in sorted(over_cap.items()):
+                if ordinal not in kept:
+                    warnings.append(f"{pdb_name}: ordinal {ordinal} has at least {count} folded public symbols "
+                                    f"(more than {MAX_CANDIDATES}); not recorded")
             pdb_used = pdb_path
         named = {ordinal for ordinal, _name in table.ordinals} | {ordinal for ordinal, _names in table.candidates}
         unnamed = len({e.ordinal for e in directory.entries if e.name is None and not e.is_forwarder} - named)
         document = MapDocument.create([table], f"exported by Ordinal Resolver from {base}")
     elif is_import_library(data) or base.lower().endswith(".def"):
-        document = load_map_source(source_path)
+        document = load_map_source(source_path, warnings)
         document = MapDocument.create(document.tables, f"exported by Ordinal Resolver from {base}")
     else:
         raise ParseError(f"{base} is neither a PE image, an import library nor a module-definition file")
     save_map_file(out_path, document)
+    _warn_all(warnings)
     return ExportSummary(out_path, tuple(t.module for t in document.tables), tuple(t.arch for t in document.tables),
-                         document.entry_count(), document.candidate_count(), pdb_used, unnamed)
+                         document.entry_count(), document.candidate_count(), pdb_used, unnamed, tuple(warnings))
 
 
 def export_map_from_dll(dll_path: str, out_path: str) -> Tuple[int, str]:

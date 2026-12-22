@@ -433,9 +433,14 @@ class MapDocument:
         selected = sorted((t for t in self.tables if wanted is None or t.module in wanted), key=_table_key)
         specific = [t for t in selected if arch_key and arch_key != "any" and t.arch == arch_key]
         neutral = [t for t in selected if t.arch == "any"]
+        # An ordinal the architecture's own table folds (candidates only) keeps its candidates: an "any"
+        # name must not override what the specific table says is ambiguous on this architecture.
+        folded = {(t.module, ordinal) for t in specific for ordinal, _names in t.candidates}
         for overwrite, tables in ((True, specific), (False, neutral)):
             for table in tables:
                 for ordinal, name in table.ordinals:
+                    if not overwrite and (table.module, ordinal) in folded:
+                        continue
                     result.add(table.module, ordinal, name, overwrite=overwrite, origin=origin)
         for overwrite, tables in ((True, specific), (False, neutral)):
             for table in tables:

@@ -388,6 +388,7 @@ Opt-in tests, skipped by default:
 | --- | --- |
 | `ORDINAL_RESOLVER_REAL_BINARIES=1` | Run the tests that read the host's own Windows files: DLLs and programs in `System32` and `SysWOW64` (under `SystemRoot`) and the Windows SDK import libraries (under `ProgramFiles(x86)`). |
 | `ORDINAL_RESOLVER_SLOW=1` | Together with the variable above, compare the export parser with `pefile` on every DLL in `System32` and `SysWOW64`. |
+| `ORDINAL_RESOLVER_PERF=1` | Also check the elapsed-time budgets of the tests that guard against slow parsing (without it those tests still run and check their results, but not the clock). |
 | `BN_PYTHON_API=<dir>` | The `binaryninja` package directory of a Binary Ninja installation, for the test that checks the stand-in API against the real one. Without it the default install folders (under `LOCALAPPDATA` and `ProgramFiles`, or the macOS and Linux defaults) are tried. |
 
 ## License

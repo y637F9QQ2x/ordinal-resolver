@@ -114,7 +114,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert manifest["version"] == "1.0.4" and VERSION_RE.match(manifest["version"])
+    assert manifest["version"] == "1.0.5" and VERSION_RE.match(manifest["version"])
     from ordinal_resolver import __version__
 
     assert __version__ == manifest["version"]
@@ -168,6 +168,7 @@ def test_pyproject_header_and_core_coverage_gate():
 def test_ci_runs_the_full_matrix_with_the_coverage_gate():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # scarce macOS runners get CANCELLED under release waves
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci and "fail-fast: false" in ci
     assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

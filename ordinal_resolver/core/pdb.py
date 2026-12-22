@@ -244,6 +244,9 @@ class PdbInfo:
     age: int  #: DBI age, which the CodeView record of a matching image repeats
     info_age: int  #: PDB info stream age (bumped when symbols are stripped)
     publics: Tuple[PublicSymbol, ...]
+    #: Offset of the first malformed symbol record, where reading stopped (None: every record was read).
+    #: The public symbols after it are not in ``publics``.
+    truncated_at: Optional[int] = None
 
 
 def _section_vas(raw: bytes) -> List[int]:
@@ -347,6 +350,7 @@ def read_pdb(data: BytesLike, *, should_stop: Optional[Callable[[], bool]] = Non
     publics: List[PublicSymbol] = []
     position = 0
     seen = 0
+    truncated_at: Optional[int] = None
     while position + 4 <= len(records):
         seen += 1
         if seen % _STOP_INTERVAL == 0:
@@ -354,6 +358,7 @@ def read_pdb(data: BytesLike, *, should_stop: Optional[Callable[[], bool]] = Non
         length, kind = struct.unpack_from("<HH", records, position)
         end = position + 2 + length
         if length < 2 or end > len(records):
+            truncated_at = position  # the records after a malformed one cannot be found
             break
         # S_PUB32: flags, offset and segment (10 bytes), then the name and its NUL, all inside this record.
         room = end - (position + 14) - 1
@@ -367,7 +372,8 @@ def read_pdb(data: BytesLike, *, should_stop: Optional[Callable[[], bool]] = Non
                         raise ParseError(f"too many public symbols (at most {MAX_PUBLICS} are read)")
                     publics.append(PublicSymbol(name, rva, bool(flags & 0x3)))
         position = end
-    return PdbInfo(guid=headers.guid, age=headers.dbi_age, info_age=headers.info_age, publics=tuple(publics))
+    return PdbInfo(guid=headers.guid, age=headers.dbi_age, info_age=headers.info_age, publics=tuple(publics),
+                   truncated_at=truncated_at)
 
 
 def read_pdb_publics(data: BytesLike) -> Tuple[uuid.UUID, List[PublicSymbol]]:
@@ -392,11 +398,15 @@ def group_publics(publics: List[PublicSymbol], machine: int) -> Dict[int, List[s
 
 
 def name_ordinal_only_exports(directory: ExportDirectory, publics: List[PublicSymbol],
+                              over_cap: Optional[Dict[int, int]] = None,
                               ) -> Tuple[Dict[int, str], Dict[int, Tuple[str, ...]]]:
     """Names (and folded-code candidates) for the exports of ``directory`` that have no name.
 
     A public symbol counts only when no named export of the DLL carries it.
-    Forwarders are skipped: they have no code in the DLL.
+    Forwarders are skipped: they have no code in the DLL.  An ordinal with
+    more than ``MAX_CANDIDATES`` folded symbols gets neither; when
+    ``over_cap`` is given, it receives ``ordinal -> at least this many names``
+    for each of them.
     """
     named = directory.names_by_ordinal()
     exported = set(named.values())
@@ -421,12 +431,18 @@ def name_ordinal_only_exports(directory: ExportDirectory, publics: List[PublicSy
             names[entry.ordinal] = found[0]
         elif 2 <= len(found) <= MAX_CANDIDATES:
             candidates[entry.ordinal] = tuple(found)
+        elif len(found) > MAX_CANDIDATES and over_cap is not None:
+            over_cap[entry.ordinal] = len(found)
     return names, candidates
 
 
-def table_with_pdb(table: MapTable, directory: ExportDirectory, pdb: PdbInfo, source: str = "") -> MapTable:
-    """``table`` (from the export directory) plus the ordinal-only exports the PDB names."""
-    names, candidates = name_ordinal_only_exports(directory, list(pdb.publics))
+def table_with_pdb(table: MapTable, directory: ExportDirectory, pdb: PdbInfo, source: str = "",
+                   over_cap: Optional[Dict[int, int]] = None) -> MapTable:
+    """``table`` (from the export directory) plus the ordinal-only exports the PDB names.
+
+    ``over_cap``: see :func:`name_ordinal_only_exports`.
+    """
+    names, candidates = name_ordinal_only_exports(directory, list(pdb.publics), over_cap)
     entries = dict(table.ordinals)
     for ordinal, name in names.items():
         entries.setdefault(ordinal, name)

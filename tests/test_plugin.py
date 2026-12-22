@@ -658,6 +658,20 @@ def test_export_warns_about_empty_maps(registered, tmp_path, ui):
     assert box[3] == bn.MessageBoxIcon.WarningIcon and "2 ordinal-only export(s) have no name (export again" in box[1]
 
 
+def test_export_shows_what_could_not_be_read(registered, tmp_path, ui):
+    built = build_pe([named(1, "Alpha"), named(2, "Beta")], dll_name="Damaged.dll")
+    dll = tmp_path / "Damaged.dll"
+    dll.write_bytes(built.patched("name_pointers", "<I", 0x7FFF0000))  # name #0 cannot be read
+    bn.queue_response("get_open_filename_input", str(dll))
+    bn.queue_response("get_save_filename_input", str(tmp_path / "out.json"))
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    summary = plugin.export_map_command(make_view()).summary
+    assert summary.entries == 1 and len(summary.warnings) == 1
+    (box,) = messages("Warning: 1 problem(s) while reading")
+    assert box[3] == bn.MessageBoxIcon.WarningIcon and summary.warnings[0] in box[1]
+    assert logged(summary.warnings[0], "warn")
+
+
 def dll_with_pdb(tmp_path, pdb_name="vendor.pdb"):
     built = build_pe([named(1, "Named"), Export(2, rva=TEXT_RVA + 0x10), Export(3, rva=TEXT_RVA + 0x20)],
                      dll_name="vendor.dll", codeview=(GUID.bytes_le, 1, "vendor.pdb"))

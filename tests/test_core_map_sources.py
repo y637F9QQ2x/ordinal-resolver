@@ -26,6 +26,23 @@ def test_import_libraries():
     assert "vendor.lib" in document.source and document.tables[0].source == "import library vendor.lib"
 
 
+def test_import_library_skips_are_reported():
+    data = archive(member(b"v/", short_import(0x8664, "VendorInit", "VENDOR.dll", 1, 0)),
+                   member(b"v/", short_import(0xA641, "ec_only", "VENDOR.dll", 2, 0)),
+                   member(b"o/", short_import(0x1234, "f", "ODD.dll", 3, 0)),
+                   member(b"o/", short_import(0x1234, "g", "ODD.dll", 4, 0)))
+    warnings = []
+    document = map_source_from_bytes("vendor.lib", data, warnings)
+    assert [t.module for t in document.tables] == ["vendor"]
+    assert warnings == ["vendor.lib: 1 import-by-ordinal object(s) skipped (ARM64EC object)",
+                        "vendor.lib: 2 import-by-ordinal object(s) skipped (unknown machine)"]
+    clean = []
+    map_source_from_bytes("vendor.lib", archive(member(b"v/", short_import(0x8664, "A", "V.dll", 1, 0))), clean)
+    map_source_from_bytes("Widgets.def", b"EXPORTS\n WidgetCreate @1\n", clean)
+    assert clean == []
+    assert map_source_from_bytes("vendor.lib", data) == document  # the list is optional
+
+
 def test_import_library_without_lib_extension_is_recognised_by_content():
     data = archive(member(b"v/", short_import(0x14C, "_VendorInit@0", "VENDOR.dll", 1, 0)))
     assert map_source_from_bytes("vendor.bin", data).tables[0].as_dict() == {1: "VendorInit"}

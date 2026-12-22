@@ -103,6 +103,41 @@ def test_inspected_dlls_keep_no_file_bytes(tmp_path):
     assert info.modules == ("ws2_32",) and info.arch == "x86"
 
 
+def test_damaged_dll_export_tables_are_logged_and_reported(tmp_path):
+    built = build_pe([named(77, "FromDll"), named(78, "Kept")], dll_name="WS2_32.dll")
+    dll = tmp_path / "ws2_32.dll"
+    dll.write_bytes(built.patched("name_pointers", "<I", 0x7FFF0000))  # name #0 ("FromDll") cannot be read
+    bv = make_view(imports=(("WS2_32.dll", 77), ("WS2_32.dll", 78)))
+    bn.LOG.clear()
+    sources = adapter.load_maps(bv, ["ws2_32"], adapter.Options(dll_search_paths=(str(tmp_path),)))
+    assert sources.maps.lookup("ws2_32", 78) == "Kept" and sources.maps.lookup("ws2_32", 77) is None
+    damaged = [e for e in sources.errors if "name #0 unreadable" in e]
+    assert len(damaged) == 1 and damaged[0].startswith(str(dll))
+    assert ("warn", damaged[0], adapter.LOGGER) in bn.LOG
+    # The DLL chosen in "Resolve Ordinal Imports Using DLL..." reports it too.
+    chosen = adapter.load_maps(bv, ["ws2_32"], adapter.Options(), str(dll))
+    assert [e for e in chosen.errors if "name #0 unreadable" in e] == damaged
+    outcome = adapter.resolve_view(bv, adapter.Options(dll_search_paths=(str(tmp_path),)), dry_run=True)
+    assert damaged[0] in outcome.sources.errors
+    # An intact DLL adds no problem.
+    dll.write_bytes(built.data)
+    assert adapter.load_maps(bv, ["ws2_32"], adapter.Options(dll_search_paths=(str(tmp_path),))).errors == []
+
+
+def test_skipped_import_library_objects_are_logged_and_reported(tmp_path):
+    library = tmp_path / "ws2_32.lib"
+    library.write_bytes(archive(member(b"w/", short_import(0x14C, "_FromLib@0", "WS2_32.dll", 77, 0)),
+                                member(b"o/", short_import(0x1234, "f", "WS2_32.dll", 78, 0))))
+    bv = make_view(imports=(("WS2_32.dll", 77),))
+    expected = "ws2_32.lib: 1 import-by-ordinal object(s) skipped (unknown machine)"
+    bn.LOG.clear()
+    configured = adapter.load_maps(bv, ["ws2_32"], adapter.Options(map_paths=(str(library),)))
+    assert configured.maps.lookup("ws2_32", 77) == "FromLib" and configured.errors == [expected]
+    assert ("warn", expected, adapter.LOGGER) in bn.LOG
+    chosen = adapter.load_maps(bv, ["ws2_32"], adapter.Options(), str(library))
+    assert chosen.maps.lookup("ws2_32", 77) == "FromLib" and chosen.errors == [expected]
+
+
 def test_each_search_directory_is_listed_once_per_run(tmp_path, monkeypatch):
     first, second = tmp_path / "first", tmp_path / "second"
     for directory in (first, second):

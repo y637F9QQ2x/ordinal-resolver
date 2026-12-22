@@ -184,23 +184,38 @@ def ordinal_imports(data: BytesLike) -> Dict[int, Dict[int, List[str]]]:
     return {machine: {ordinal: list(names) for ordinal, names in table.items()} for machine, table in found.items()}
 
 
-def tables_from_import_library(data: BytesLike, source: str = "") -> List[MapTable]:
+def tables_from_import_library(data: BytesLike, source: str = "",
+                               skipped: Optional[Dict[str, int]] = None) -> List[MapTable]:
     """One table per (DLL, architecture) of the import-by-ordinal objects of an import library.
 
     Umbrella libraries that cover several DLLs give several tables.  When the
     library lists more than one name for an ordinal, the first one is used.
-    Objects for an unknown machine, and ARM64EC objects, are skipped.
+    Objects for an unknown machine, and ARM64EC objects, are skipped; so are
+    objects whose DLL name or symbol name is unusable.  When ``skipped`` is
+    given, it receives ``reason -> number of import-by-ordinal objects skipped``.
     """
+    def skip(reason: str) -> None:
+        if skipped is not None:
+            skipped[reason] = skipped.get(reason, 0) + 1
+
     grouped: Dict[Tuple[str, str], Dict[int, str]] = {}
     for entry in iter_import_library(data):
         if entry.name_type != _NAME_TYPE_ORDINAL or entry.ordinal_or_hint > MAX_ORDINAL:
             continue
         if entry.machine in _EC_MACHINES:
+            skip("ARM64EC object")
             continue
         arch = machine_arch(entry.machine)
         module = normalize_module_name(entry.dll)
         name = undecorate_c_name(entry.symbol, entry.machine)
-        if not arch or not module or not is_valid_symbol_name(name):
+        if not arch:
+            skip("unknown machine")
+            continue
+        if not module:
+            skip("unusable DLL name")
+            continue
+        if not is_valid_symbol_name(name):
+            skip("invalid symbol name")
             continue
         grouped.setdefault((module, arch), {}).setdefault(entry.ordinal_or_hint, name)
     return [MapTable(module, arch, tuple(sorted(entries.items())), source[:MAX_TEXT_FIELD])

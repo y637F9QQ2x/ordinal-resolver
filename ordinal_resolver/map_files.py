@@ -9,7 +9,7 @@ every map comes from a file the user configured or chose.
 from __future__ import annotations
 
 import os
-from typing import Optional, Union
+from typing import List, Optional, Union
 
 from .core.errors import ParseError
 from .core.map_sources import MAX_LIBRARY_BYTES, map_source_from_bytes
@@ -44,15 +44,16 @@ def load_map_file(path: PathLike) -> MapDocument:
     return decode_document(read_limited(path, MAX_FILE_BYTES))
 
 
-def load_map_source(path: PathLike) -> MapDocument:
+def load_map_source(path: PathLike, warnings: Optional[List[str]] = None) -> MapDocument:
     """The ordinal tables of a map, import library or module-definition file.
 
     Raises ParseError for malformed or unsupported content and OSError when
-    the file cannot be read.
+    the file cannot be read.  ``warnings``: see
+    :func:`~ordinal_resolver.core.map_sources.map_source_from_bytes`.
     """
     name = os.path.basename(os.fspath(path))
     limit = MAX_LIBRARY_BYTES if name.lower().endswith(".lib") else MAX_FILE_BYTES
-    return map_source_from_bytes(name, read_limited(path, limit))
+    return map_source_from_bytes(name, read_limited(path, limit), warnings)
 
 
 def save_map_file(path: PathLike, document: MapDocument, *, compressed: Optional[bool] = None) -> int:
