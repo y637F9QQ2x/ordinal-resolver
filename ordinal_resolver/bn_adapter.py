@@ -723,6 +723,14 @@ def clear_source_cache() -> None:
         _SOURCE_CACHE_SIZE["entries"] = 0
 
 
+def _forget_cached_source(path: str) -> None:
+    """Drop every cached parse of ``path``: a file rewritten in place may keep its size, time and file id."""
+    name = os.path.normcase(os.path.abspath(path))
+    with _SOURCE_CACHE_LOCK:
+        for key in [k for k in _SOURCE_CACHE if k[0] == name]:
+            _SOURCE_CACHE_SIZE["entries"] -= _SOURCE_CACHE.pop(key)[2]
+
+
 def _cached_map_source(path: str, warnings: List[str]) -> MapDocument:
     """:func:`load_map_source` through the cache.  What the parser skipped is appended to ``warnings`` on every
     call, cache hit or not; ParseError and OSError propagate and leave nothing cached."""
@@ -1031,8 +1039,11 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
             parts.append((chosen, lambda relevant, new, p=dll_path, d=detail:
                           f"{p} ({d}): {relevant} relevant entries ({new} new)"))
 
+    # The files named after modules to check (``verify_modules``) are wanted from a large directory as well;
+    # forwarder targets are known only once the DLLs are read, so they cannot choose files.
+    verified = {normalize_module_name(m) for m in verify_modules if normalize_module_name(m)}
     map_documents: List[Tuple[str, MapDocument]] = []
-    for path in iter_map_files(options.map_paths, sources.errors, wanted):
+    for path in iter_map_files(options.map_paths, sources.errors, wanted | verified):
         _check_stop(should_stop)
         try:
             skipped: List[str] = []
@@ -1095,7 +1106,7 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
 
     wanted |= {normalize_module_name(target.module) for _m, _o, target, _org in pending
                if normalize_module_name(target.module)}
-    checked = wanted | {normalize_module_name(m) for m in verify_modules if normalize_module_name(m)}
+    checked = wanted | verified
     verify = OrdinalMap()
     for path, document in map_documents:
         part = document.ordinal_map(arch, wanted, origin=path)
@@ -2131,7 +2142,10 @@ def export_map(source_path: str, out_path: str, *, pdb_path: Optional[str] = Non
     else:
         raise ParseError(f"{base} is neither a PE image, an import library nor a module-definition file")
     report(f"writing {os.path.basename(out_path)}")
-    save_map_file(out_path, document)
+    try:
+        save_map_file(out_path, document)
+    finally:
+        _forget_cached_source(out_path)
     _warn_all(warnings)
     return ExportSummary(out_path, tuple(t.module for t in document.tables), tuple(t.arch for t in document.tables),
                          document.entry_count(), document.candidate_count(), pdb_used, unnamed, tuple(warnings))

@@ -127,3 +127,22 @@ def test_candidate_conflicts_appear_in_both_reports():
     assert "## Sources disagree" in markdown and "A \\| B" in markdown and "A \\| C" in markdown
     text = plan_text(plan, conflicts=[conflict])
     assert "mfc42!#5: used A | B (first.lib), ignored A | C (second.lib)" in text
+
+
+def test_differing_candidate_lists_are_reported_when_a_name_is_kept_too():
+    target = OrdinalMap()
+    target.add("mfc42", 5, "X", origin="first")
+    target.add_candidates("mfc42", 5, ["X", "Y"], origin="first")
+    conflicts = []
+    target.update_from(folded(["X", "Z"], "second"), conflicts=conflicts)
+    assert conflicts == [Conflict("mfc42", 5, "X | Y", "first", "X | Z", "second")]
+    assert target.lookup("mfc42", 5) == "X" and target.candidates("mfc42", 5) == ("X", "Y")
+
+
+def test_a_kept_name_with_equal_candidate_sets_is_no_conflict():
+    target = OrdinalMap()
+    target.add("mfc42", 5, "X", origin="first")
+    target.add_candidates("mfc42", 5, ["X", "Y"], origin="first")
+    conflicts = []
+    target.update_from(folded(["Y", "X"], "second"), conflicts=conflicts)
+    assert conflicts == []

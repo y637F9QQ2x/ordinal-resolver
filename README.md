@@ -47,7 +47,8 @@ Where the output goes:
   disagree, and names Binary Ninja assigned that disagree with your ordinal
   maps. Each table shows at most 2,000 rows (200 for the disagreeing
   sources) and says how many more there are; the plain-text form of the
-  report lists them all. When the view's raw file cannot be read for its
+  report lists them all, except the disagreeing sources, which both forms
+  cap at 200 rows. When the view's raw file cannot be read for its
   import tables, the report says so and why (see *Limitations*).
 - **The Tags pane**: every import that stays unresolved gets an
   *Unresolved Ordinal Import* tag at its IAT slot, with the reason, so the

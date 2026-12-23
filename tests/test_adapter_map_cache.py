@@ -238,3 +238,59 @@ def test_a_source_parsed_twice_at_once_is_counted_once(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, "load_map_source", racing)
     adapter._cached_map_source(path, [])
     assert len(adapter._SOURCE_CACHE) == 1 and adapter._SOURCE_CACHE_SIZE["entries"] == 2
+
+
+# ------------------------------------------------------------------ regressions
+
+
+def test_verify_only_module_files_survive_the_cap(tmp_path, monkeypatch):
+    # ws2_32 is only checked (verify_modules), not named; its import library sorts last case-insensitively.
+    maps = tmp_path / "maps"
+    maps.mkdir()
+    save(maps / "a.json", "other", {1: "FromA"})
+    save(maps / "b.json", "other", {2: "FromB"})
+    (maps / "WS2_32.Lib").write_bytes(archive(member(b"w/", short_import(0x14C, "FromLib", "WS2_32.dll", 3, 0))))
+    monkeypatch.setattr(adapter, "MAX_MAP_FILES", 2)
+    sources = adapter.load_maps(make_view(), ["kernel32"], adapter.Options(map_paths=(str(maps),)),
+                                verify_modules=["ws2_32"])
+    assert sources.verify is not None and sources.verify.lookup("ws2_32", 3) == "FromLib"
+    assert any("only 2 are read: the 1 named after modules this view imports" in e for e in sources.errors)
+    # Verify-only modules choose which files are read; they do not become modules to name.
+    assert sources.maps.lookup("ws2_32", 3) is None
+
+
+def test_export_map_forgets_the_cached_parse_of_the_file_it_rewrites(tmp_path, counting):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "widgets.def").write_bytes(b"EXPORTS\n WidgetOne @1\n")
+    (second / "widgets.def").write_bytes(b"EXPORTS\n WidgetTwo @1\n")
+    out = str(tmp_path / "widgets.json")
+    adapter.export_map(str(first / "widgets.def"), out)
+    assert adapter._cached_map_source(out, []).ordinal_map("any", {"widgets"}).lookup("widgets", 1) == "WidgetOne"
+    before = os.stat(out)
+    adapter.export_map(str(second / "widgets.def"), out)  # same size, rewritten in place
+    os.utime(out, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert adapter._source_cache_key(out) == (os.path.normcase(os.path.abspath(out)), before.st_size,
+                                              before.st_mtime_ns, before.st_ino)
+    assert adapter._cached_map_source(out, []).ordinal_map("any", {"widgets"}).lookup("widgets", 1) == "WidgetTwo"
+    assert [path for path in counting.calls if path == out] == [out, out]
+    assert adapter._SOURCE_CACHE_SIZE["entries"] == sum(entry[2] for entry in adapter._SOURCE_CACHE.values())
+
+
+def test_a_failed_export_still_forgets_the_cached_parse(tmp_path, monkeypatch):
+    out = save(tmp_path / "widgets.json", "widgets", {1: "Old"})
+    adapter._cached_map_source(out, [])
+    other = save(tmp_path / "other.json", "other", {1: "Kept"})
+    adapter._cached_map_source(other, [])
+    deffile = tmp_path / "widgets.def"
+    deffile.write_bytes(b"EXPORTS\n WidgetOne @1\n")
+
+    def failing(path, document):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(adapter, "save_map_file", failing)
+    with pytest.raises(OSError):
+        adapter.export_map(str(deffile), out)
+    assert [key[0] for key in adapter._SOURCE_CACHE] == [os.path.normcase(os.path.abspath(other))]
+    assert adapter._SOURCE_CACHE_SIZE["entries"] == 2

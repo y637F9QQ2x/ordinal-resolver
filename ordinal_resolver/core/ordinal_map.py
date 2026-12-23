@@ -228,8 +228,10 @@ class OrdinalMap(Mapping[Key, str]):
         from the one this map keeps, a name of this map that is not among the
         candidates ``other`` gives, and a name of ``other`` that is not among
         the candidates this map holds (the name is then used, because a name
-        beats candidates).  Lists appear in ``Conflict.kept``/``other`` as
-        their sorted names joined by ``" | "``.
+        beats candidates).  A key gets one such row: when this map's name is
+        among the candidates of ``other``, differing lists are still reported.
+        Lists appear in ``Conflict.kept``/``other`` as their sorted names
+        joined by ``" | "``.
         """
         source_map = other if isinstance(other, OrdinalMap) else None
         track = conflicts is not None and not overwrite
@@ -265,10 +267,9 @@ class OrdinalMap(Mapping[Key, str]):
                 if not track:
                     continue
                 kept_name = self._entries.get(key) if key not in named_here else None
-                if kept_name is not None:
-                    if kept_name not in names:
-                        conflicts.append(Conflict(key[0], key[1], kept_name, self._origins.get(key, ""),
-                                                  _joined(names), entry_origin))
+                if kept_name is not None and kept_name not in names:
+                    conflicts.append(Conflict(key[0], key[1], kept_name, self._origins.get(key, ""),
+                                              _joined(names), entry_origin))
                 elif not added and previous is not None and set(previous[0]) != set(names):
                     conflicts.append(Conflict(key[0], key[1], _joined(previous[0]), previous[1],
                                               _joined(names), entry_origin))

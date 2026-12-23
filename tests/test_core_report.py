@@ -422,3 +422,15 @@ def test_revert_reports_libraries_that_stay_attached():
     alone = RevertResult(libraries_kept=["ws2_32.dll"])  # nothing else was recorded
     assert escaped in revert_markdown(alone) and f"  {line}" in revert_text(alone)
     assert "type library" not in revert_markdown(RevertResult(restored=2))
+
+
+def test_readme_states_the_conflict_cap_of_both_report_forms():
+    # The plain-text report lists every row of the other tables, but caps "Sources disagree" like the Markdown.
+    from pathlib import Path
+
+    readme = " ".join((Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8").split())
+    assert ("the plain-text form of the report lists them all, except the disagreeing sources, which both forms "
+            f"cap at {MAX_CONFLICT_ROWS} rows") in readme
+    conflicts = [Conflict("ws2_32", n, "a", "", "b", "") for n in range(MAX_CONFLICT_ROWS + 1)]
+    plain = plan_text(_plan(), conflicts=conflicts)
+    assert plain.count(": used a (-), ignored b (-)") == MAX_CONFLICT_ROWS and "... and 1 more" in plain
