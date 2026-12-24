@@ -49,8 +49,8 @@ report lists them all, except the disagreeing sources, which both forms
 cap at 200 rows. When the view's raw file cannot be read for its
 import tables, the report says so and why (see *Limitations*).
 
-Each import that stays unresolved gets an *Unresolved Ordinal Import* tag at
-its IAT slot that gives the reason, and the Tags pane lists these tags. A
+Each import that stays unresolved gets an *Unresolved Ordinal Import* tag,
+with the reason, at its IAT slot, and the Tags pane lists these tags. A
 later run replaces them when they change.
 
 The *Ordinal Resolver* logger gets a one-line summary and every warning. When
@@ -382,8 +382,9 @@ and programs of the machine they run on, within the safety limits that
 pefile applies by design. Tests that read the host's own Windows files
 (`System32`, `SysWOW64`, the Windows SDK) run only with
 `ORDINAL_RESOLVER_REAL_BINARIES=1`, because those builds differ from one
-machine to the next, and tests that need `pefile` or the Binary Ninja API
-sources are skipped when those are missing. The core package
+machine to the next. Tests that need installed Windows DLLs, the Windows SDK,
+`pefile` or the Binary Ninja API sources are skipped when those are missing.
+The core package
 (`ordinal_resolver/core`) uses only the standard library, does not import
 `binaryninja` and reads no files; `ordinal_resolver/map_files.py` reads and
 writes the map files. The coverage report fails below 90 % for the core.
