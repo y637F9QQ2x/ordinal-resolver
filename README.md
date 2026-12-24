@@ -32,31 +32,30 @@ packages beyond the standard library.
    SDK) to *Extra ordinal maps* (`Settings > Ordinal Resolver`), or add a
    folder that holds the DLLs to *DLL search paths*.
    *Resolve Ordinal Imports Using DLL...* takes one file without any setting.
-3. Run **Plugins > Ordinal Resolver > Preview Ordinal Imports**. The report
+3. Run `Plugins > Ordinal Resolver > Preview Ordinal Imports`. The report
    lists what would be renamed and why the rest cannot be; nothing changes
    yet. In the UI it then asks whether to apply the renames.
-4. Run **Plugins > Ordinal Resolver > Resolve Ordinal Imports** (or answer
-   *Yes* in step 3). All changes form one undo step.
+4. Run `Plugins > Ordinal Resolver > Resolve Ordinal Imports` (or answer
+   *Yes* in step 3).
 
-Where the output goes:
+The report opens in a Markdown report tab. It has one row per import with the
+new name, its symbols (IAT, extern, thunk), the source that supplied the name
+and, after a resolve, whether it was renamed. It also lists the unresolved
+imports with the reason, problems with the configured sources, sources that
+disagree, and names Binary Ninja assigned that disagree with your ordinal
+maps. Each table shows at most 2,000 rows (200 for the disagreeing
+sources) and says how many more there are; the plain-text form of the
+report lists them all, except the disagreeing sources, which both forms
+cap at 200 rows. When the view's raw file cannot be read for its
+import tables, the report says so and why (see *Limitations*).
 
-- **The report** (a Markdown report tab): one row per import with the new
-  name, its symbols (IAT, extern, thunk), the source that supplied the name
-  and, after a resolve, whether it was renamed. It also lists the unresolved
-  imports with the reason, problems with the configured sources, sources that
-  disagree, and names Binary Ninja assigned that disagree with your ordinal
-  maps. Each table shows at most 2,000 rows (200 for the disagreeing
-  sources) and says how many more there are; the plain-text form of the
-  report lists them all, except the disagreeing sources, which both forms
-  cap at 200 rows. When the view's raw file cannot be read for its
-  import tables, the report says so and why (see *Limitations*).
-- **The Tags pane**: every import that stays unresolved gets an
-  *Unresolved Ordinal Import* tag at its IAT slot, with the reason, so the
-  leftovers form a work list. A later run replaces these tags when they
-  change.
-- **The Log**, under the *Ordinal Resolver* logger: a one-line summary and
-  every warning. When a command fails, a message box says so (in the UI) and
-  the log has the details.
+Each import that stays unresolved gets an *Unresolved Ordinal Import* tag at
+its IAT slot that gives the reason, and the Tags pane lists these tags. A
+later run replaces them when they change.
+
+The *Ordinal Resolver* logger gets a one-line summary and every warning. When
+a command fails, a message box says so (in the UI) and the log has the
+details.
 
 ## What it does
 
@@ -88,7 +87,7 @@ Where the output goes:
   the resolved name, so navigation to an attached dependency follows it.
 - Applies all changes as one undo step. It also records them in the view's
   metadata (`ordinal_resolver.state`, a versioned record of the renames, tags
-  and attached type libraries), so **Revert Resolved Names** can undo them
+  and attached type libraries), so *Revert Resolved Names* can undo them
   later, even after the undo history is gone. Records written by version
   1.0.1 and earlier (`ordinal_resolver.renames`, `.tags`, `.type_libraries`)
   are still read, and are moved to the new key the next time the plugin
@@ -108,7 +107,7 @@ Where the output goes:
 
 ## Commands
 
-All commands are under **Plugins > Ordinal Resolver**.
+All commands are under `Plugins > Ordinal Resolver`.
 
 | Command | Effect |
 | --- | --- |
@@ -129,7 +128,7 @@ The sources are tried in this order; the first one that knows a
 2. map files, import libraries and `.def` files from the *Extra ordinal maps*
    setting, in the order listed;
 3. a DLL for the module: the project file that backs the view's external
-   library for it, then (with *Search next to the binary*) the analysed file's
+   library for it, then (with *Search next to the binary*) the analyzed file's
    directory and its Binary Ninja project, then the *DLL search paths*. The
    DLL is found by the import's own file name (`WINSPOOL.DRV`) or by
    `<module>` with any PE extension. A DLL whose architecture differs from the
@@ -141,12 +140,12 @@ the disagreement under *Sources disagree*. This includes folded-code ordinals:
 two different candidate lists, or a name that is not among another source's
 candidates (a list is shown as its names joined by `|`). Files of *Extra
 ordinal maps* are parsed once and kept in memory while they are unchanged
-(same size and modification time), so later runs do not read them again. After the merge, *Module aliases*
-(`ws2_32_old=ws2_32`) let a renamed DLL use the maps of the DLL it is a copy
-of, and ordinal-only exports forwarded by ordinal (`WS2_32.#23`) are named
-through the target module's map.
+(same size and modification time), so later runs do not read them again.
+After the merge, *Module aliases* (`ws2_32_old=ws2_32`) let a renamed DLL use
+the maps of the DLL it is a copy of, and ordinal-only exports forwarded by
+ordinal (`WS2_32.#23`) are named through the target module's map.
 
-> **Caution: DLL-derived names are only right for the matching build.** The
+> **Caution:** DLL-derived names are only right for the matching build. The
 > named exports of a Windows DLL get their ordinals from the linker, and those
 > numbers can change between builds and between architectures of the same
 > DLL. A DLL from *DLL search paths* or *Resolve Ordinal Imports Using DLL...*
@@ -160,38 +159,36 @@ gives `AppendMenuW`). It parses the export table itself: the ordinal base, the
 name-ordinal table (which holds unbiased indexes), aliases, forwarders and the
 section layout as the loader maps it. The parser uses bounds-checked reads and
 caps (96 sections, 65,536 functions or names, 4,096-byte names). Malformed
-input ends in a parse error or a warning, never in another exception; seeded
-fuzz tests check this, for the import-library, `.def` and PDB readers too.
-Opt-in tests compare the export and import parsers with
-[pefile](https://github.com/erocarrera/pefile) on the DLLs and programs of
-the machine they run on, within the safety limits that pefile applies by
-design. Every test that reads the host's own Windows files (`System32`,
-`SysWOW64`, the Windows SDK) is opt-in with
-`ORDINAL_RESOLVER_REAL_BINARIES=1`, because those builds differ from one
-machine to the next; the default run uses synthetic data only.
+input ends in a parse error or a warning, never in another exception; the
+import-library, `.def` and PDB readers behave the same way.
+
+The plugin makes no network connections. It reads files only from the
+configured paths, the analyzed file's directory and project (when enabled)
+and the files you pick in its dialogs. A PDB next to a DLL is looked for
+under the name the DLL's debug record gives, but only inside the DLL's own
+folder. It writes only the map files you save with the export command.
 
 ### Getting ordinal names
 
-No ordinal maps are bundled with Ordinal Resolver. Ordinal-to-name tables
-extracted from vendor files (import libraries, DLLs, symbol files) are not
-redistributed here, because their licence terms are not clear enough to share
-them. The plugin reads such files from your own installation instead:
+Ordinal-to-name tables extracted from vendor files (import libraries, DLLs,
+symbol files) are not redistributed here, because their license terms are not
+clear enough to share them. The plugin reads such files from your own
+installation instead:
 
-- **Import libraries.** The import libraries of the Windows SDK (the `um\x86`,
-  `um\x64` and `um\arm64` folders of the SDK's `Lib` directory) and of the
-  Visual C++ MFC libraries record the ordinal of every function that is
-  imported by ordinal; these ordinals are fixed when the DLL is built. Add the
-  `.lib` files you need to *Extra ordinal maps*, or a folder that holds
-  copies of them (at most 256 map files are read from one folder; files
-  named after a module the view imports, such as `WS2_32.Lib`, are read
-  first).
-- **Module-definition files** with `name @ordinal` exports.
-- **DLLs**, through *DLL search paths*, *Search next to the binary* or
+- Import libraries of the Windows SDK (the `um\x86`, `um\x64` and `um\arm64`
+  folders of the SDK's `Lib` directory) and of the Visual C++ MFC libraries.
+  They record the ordinal of every function that is imported by ordinal, and
+  these ordinals are fixed when the DLL is built. Add the `.lib` files you
+  need to *Extra ordinal maps*, or a folder that holds copies of them (at
+  most 256 map files are read from one folder; files named after a module
+  the view imports, such as `WS2_32.Lib`, are read first).
+- Module-definition files with `name @ordinal` exports.
+- DLLs, through *DLL search paths*, *Search next to the binary* or
   *Resolve Ordinal Imports Using DLL...*: their named exports, which are right
   only for the matching build (see the caution above).
-- **A DLL and its PDB.** *Export Ordinal Map From DLL or Import Library...*
-  names ordinal-only exports from the DLL's public symbols and writes a map
-  file for *Extra ordinal maps*.
+- A DLL together with its PDB: *Export Ordinal Map From DLL or Import
+  Library...* names ordinal-only exports from the DLL's public symbols and
+  writes a map file for *Extra ordinal maps*.
 
 Several exports of a DLL sometimes share one address because the linker
 folded identical code (common in MFC). An exported map keeps such an ordinal
@@ -254,7 +251,7 @@ The settings are in the *Ordinal Resolver* group (`Settings > Ordinal Resolver`)
 | --- | --- | --- |
 | `ordinal_resolver.mapPaths` | `[]` | *Extra ordinal maps*: map files, `.lib` and `.def` files, or directories of them (up to 256 files per directory, those named after an imported module first; the report warns when more are present). |
 | `ordinal_resolver.dllSearchPaths` | `[]` | *DLL search paths*: directories searched for the DLL of each imported module. The report notes directories that do not exist and modules whose DLL was not found. |
-| `ordinal_resolver.searchNextToBinary` | `false` | *Search next to the binary*: also search the analysed file's directory and its Binary Ninja project. |
+| `ordinal_resolver.searchNextToBinary` | `false` | *Search next to the binary*: also search the analyzed file's directory and its Binary Ninja project. |
 | `ordinal_resolver.moduleAliases` | `[]` | *Module aliases*: `alias=module` entries for renamed copies of a DLL. |
 | `ordinal_resolver.applyTypes` | `true` | *Apply types*: type the IAT slot and extern symbol. |
 | `ordinal_resolver.addComments` | `true` | *Comment renamed IAT entries*. |
@@ -273,12 +270,6 @@ it again after a downgrade). *Use bundled maps*
 (`ordinalResolver.useBundledMaps`) was removed together with the bundled
 maps.
 
-The plugin makes no network connections. It reads files only from the
-configured paths, the analysed file's directory and project (when enabled)
-and the files you pick in its dialogs. A PDB next to a DLL is looked for
-under the name the DLL's debug record gives, but only inside the DLL's own
-folder. It writes only the map files you save with the export command.
-
 ## Limitations
 
 - No ordinal maps are bundled. Imports are named only from a map, an import
@@ -290,8 +281,7 @@ folder. It writes only the map files you save with the export command.
   renamed only with *Rename mismatched names*. The check needs the view's raw
   file (a database keeps it); without one, or for a file larger than
   512 MiB (the report notes why), only an IAT slot without a relocation is
-  trusted, so such imports
-  are usually not checked.
+  trusted, so such imports are usually not checked.
 - A platform type library attached to type a renamed import stays attached
   after *Revert Resolved Names*: the Binary Ninja 6.0 API offers no way to
   detach a type library. It only makes the library's types available;
@@ -377,16 +367,22 @@ peutils or pefile.
 
 ```sh
 python -m pip install pytest "coverage[toml]"
-python -m coverage run -m pytest tests/
+python -m coverage run -m pytest tests/ -v
 python -m coverage report
 ```
 
 The tests need Python 3.10 or newer and pytest; they replace Binary Ninja with
-a stand-in for its Python API (`tests/fake_binaryninja`). They use synthetic
-data only: PE images, import libraries and program databases built by the
-tests (`tests/pe_synth.py`, `tests/pdb_synth.py`), and a small ordinal map
-that the tests write (`tests/sample_maps.py`). Tests that compare against
-installed Windows DLLs, the Windows SDK, `pefile` or the Binary Ninja API
+a stand-in for its Python API (`tests/fake_binaryninja`). The default run uses
+synthetic data only: PE images, import libraries and program databases built
+by the tests (`tests/pe_synth.py`, `tests/pdb_synth.py`), and a small ordinal
+map that the tests write (`tests/sample_maps.py`). Seeded fuzz tests feed
+malformed input to the export-table, import-library, `.def` and PDB readers.
+Opt-in tests compare the export and import parsers with `pefile` on the DLLs
+and programs of the machine they run on, within the safety limits that
+pefile applies by design. Tests that read the host's own Windows files
+(`System32`, `SysWOW64`, the Windows SDK) run only with
+`ORDINAL_RESOLVER_REAL_BINARIES=1`, because those builds differ from one
+machine to the next, and tests that need `pefile` or the Binary Ninja API
 sources are skipped when those are missing. The core package
 (`ordinal_resolver/core`) uses only the standard library, does not import
 `binaryninja` and reads no files; `ordinal_resolver/map_files.py` reads and
