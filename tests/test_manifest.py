@@ -114,7 +114,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert manifest["version"] == "1.0.5" and VERSION_RE.match(manifest["version"])
+    assert manifest["version"] == "1.0.6" and VERSION_RE.match(manifest["version"])
     from ordinal_resolver import __version__
 
     assert __version__ == manifest["version"]
