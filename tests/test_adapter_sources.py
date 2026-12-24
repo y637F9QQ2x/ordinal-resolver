@@ -25,7 +25,7 @@ def write_dll(path, exports, dll_name, **kwargs):
     return str(path)
 
 
-# ------------------------------------------------------------------ architecture checks
+# Architecture checks
 
 
 def test_search_path_dll_of_another_architecture_is_skipped(tmp_path):
@@ -71,7 +71,7 @@ def test_missing_and_unmatched_search_paths_are_reported(tmp_path):
     assert note == [f"ws2_32.dll not found (for x86) in: {tmp_path / 'nowhere'}, {tmp_path}"]
 
 
-# ------------------------------------------------------------------ file names
+# File names
 
 
 def test_find_dll_tries_the_import_file_name_and_every_pe_extension(tmp_path):
@@ -186,7 +186,7 @@ def test_drv_import_is_resolved_from_a_search_path(tmp_path):
     assert bv.get_symbol_at(IAT).raw_name == "EnumPrinterDataW"
 
 
-# ------------------------------------------------------------------ external libraries, binary location, project
+# External libraries, binary location, project
 
 
 def test_project_file_backing_an_external_library_is_used(tmp_path):
@@ -257,7 +257,7 @@ def test_binary_location_survives_odd_views(tmp_path):
     assert adapter._binary_locations(bv) == ([str(tmp_path)], {})
 
 
-# ------------------------------------------------------------------ map files: import libraries, .def files, caps
+# Map files: import libraries, .def files, caps
 
 
 def test_map_paths_accept_import_libraries_and_def_files(tmp_path):
@@ -330,7 +330,7 @@ def test_probe_source(tmp_path):
         adapter.probe_source(str(bad))
 
 
-# ------------------------------------------------------------------ forwarders and aliases
+# Forwarders and aliases
 
 
 def test_by_name_forwarders_name_ordinal_only_exports(tmp_path):

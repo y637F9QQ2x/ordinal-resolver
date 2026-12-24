@@ -164,7 +164,7 @@ def test_fuzz_byte_reader():
             pass
 
 
-# ------------------------------------------------------------------ ordinal maps
+# Ordinal maps
 
 
 def _random_text(rng: random.Random, length: int) -> str:
@@ -284,7 +284,7 @@ def test_fuzz_gunzip_random_bytes():
     assert MAX_JSON_BYTES >= 1 << 20
 
 
-# ------------------------------------------------------------------ module-definition files
+# Module-definition files
 
 _DEF_SEED = b"""; vendor SDK
 LIBRARY "Contoso.Widgets.dll" BASE=0x10000000
@@ -344,7 +344,7 @@ def test_fuzz_def_parser():
     assert parsed > 200  # the corpus keeps a good share of valid files
 
 
-# ------------------------------------------------------------------ symbol names, forwarders, planner
+# Symbol names, forwarders, planner
 
 
 _NAME_PIECES = ["Ordinal_", "ordinal_", "#", "!", ".", "_", "-", "__imp_", "j_", "WS2_32", "ws2_32", "MFC42", ".dll",

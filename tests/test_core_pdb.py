@@ -256,7 +256,7 @@ def test_codeview_needs_a_debug_data_directory():
     assert read_codeview(bytes(data)) is None
 
 
-# ------------------------------------------------------------------ public symbols and the MSF container
+# Public symbols and the MSF container
 
 
 def test_group_publics_per_address_in_symbol_order():
@@ -322,7 +322,7 @@ def test_fuzzed_pdb_publics_raise_only_parse_errors():
             pass
 
 
-# ------------------------------------------------------------------ hostile program databases: bounded work
+# Hostile program databases: bounded work
 
 BIG = 4 * 1024 * 1024
 END = struct.pack("<HH", 2, 0x0006)

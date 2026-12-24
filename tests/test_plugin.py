@@ -48,7 +48,7 @@ def logged(text, level=None):
     return any(text in t and (level is None or level == lvl) for lvl, t, _g in bn.LOG)
 
 
-# ------------------------------------------------------------------ settings
+# Settings
 
 
 def test_register_settings_and_defaults(registered):
@@ -176,7 +176,7 @@ def test_failed_setting_registration_is_logged(monkeypatch):
     assert sum("could not be registered" in text for _l, text, _g in bn.LOG) == len(plugin.SETTINGS)
 
 
-# ------------------------------------------------------------------ validity and the busy guard
+# Validity and the busy guard
 
 
 def test_command_validity(registered):
@@ -219,7 +219,7 @@ def test_the_busy_flag_is_released_when_starting_fails(registered, monkeypatch):
     assert adapter.is_busy(bv) is None
 
 
-# ------------------------------------------------------------------ resolving and previewing
+# Resolving and previewing
 
 
 def test_resolve_command_renames_and_reports(configured):
@@ -395,7 +395,7 @@ def test_task_reports_progress(configured):
     assert plugin.preview_command(make_view()).progress_history[0] == "Ordinal Resolver: previewing ordinal imports"
 
 
-# ------------------------------------------------------------------ Resolve Ordinal Imports Using DLL...
+# Resolve Ordinal Imports Using DLL...
 
 
 def write(tmp_path, name, exports, dll_name, **kwargs):
@@ -536,7 +536,7 @@ def test_resolve_with_an_import_library(registered, tmp_path):
     assert "chosen import library; ws2_32" in task.outcome.sources.descriptions[0]
 
 
-# ------------------------------------------------------------------ reverting
+# Reverting
 
 
 def test_revert_command(configured):
@@ -611,7 +611,7 @@ def test_revert_failures_are_logged(configured, monkeypatch):
     assert task.result is None and logged("revert exploded", "error") and adapter.is_busy(bv) is None
 
 
-# ------------------------------------------------------------------ exporting maps
+# Exporting maps
 
 
 def test_export_map_command(registered, tmp_path):
@@ -770,7 +770,7 @@ def test_export_map_command_reports_errors(registered, tmp_path):
     assert not os.path.exists(tmp_path / "out.json")
 
 
-# ------------------------------------------------------------------ automatic resolving
+# Automatic resolving
 
 
 def test_automatic_resolving(configured):

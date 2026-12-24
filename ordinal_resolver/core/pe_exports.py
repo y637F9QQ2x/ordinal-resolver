@@ -315,7 +315,7 @@ class _AddressSpace:
     its first ``SizeOfRawData`` bytes come from the file (``PointerToRawData``
     rounded down to 512 when ``FileAlignment >= 512``) and the rest reads as
     zeros.  RVAs below ``SizeOfHeaders`` (and below the first section) map
-    straight to file offsets.  Overlapping sections -- invalid for the loader --
+    straight to file offsets.  Overlapping sections (invalid for the loader)
     resolve to the first matching section in table order.
     """
 

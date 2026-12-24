@@ -506,7 +506,7 @@ class MapDocument:
         return MapDocument.create(tables, self.source or other.source)
 
 
-# ---------------------------------------------------------------------------------------------- encoding
+# Encoding
 
 
 def encode_document(document: MapDocument) -> bytes:
@@ -707,7 +707,7 @@ def decode_document(data: BytesLike) -> MapDocument:
     return _document_from_object(payload)
 
 
-# ---------------------------------------------------------------------------------------------- PE-derived maps
+# PE-derived maps
 
 
 def forwarder_names(directory: ExportDirectory) -> Dict[int, str]:

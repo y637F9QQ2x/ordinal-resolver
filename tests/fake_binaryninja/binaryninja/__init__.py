@@ -18,7 +18,7 @@ import json
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-# ----------------------------------------------------------------------------------------- enums (real values)
+# Enums (real values)
 
 
 class SymbolType(enum.IntEnum):
@@ -106,7 +106,7 @@ class SectionSemantics(enum.IntEnum):
     ExternalSectionSemantics = 4
 
 
-# ----------------------------------------------------------------------------------------- recorders
+# Recorders
 
 LOG: List[Tuple[str, str, str]] = []  # (level, text, logger)
 MESSAGES: List[Tuple[str, str, Any, Any]] = []
@@ -141,7 +141,7 @@ def _reset_all() -> None:
     _demangle.DEMANGLED.clear()
 
 
-# ----------------------------------------------------------------------------------------- logging
+# Logging
 
 
 def _logger(level: str) -> Callable[..., None]:
@@ -159,7 +159,7 @@ log_error = _logger("error")
 log_alert = _logger("alert")
 
 
-# ----------------------------------------------------------------------------------------- plugin commands
+# Plugin commands
 
 
 class PluginCommand:
@@ -205,7 +205,7 @@ class PluginCommand:
         return matches[0]
 
 
-# ----------------------------------------------------------------------------------------- settings
+# Settings
 
 
 class Settings:
@@ -235,7 +235,7 @@ class Settings:
     @classmethod
     def load_stored(cls, key: str, value: Any, resource: Any = None) -> None:
         """Test helper (not in the real API): a value as a settings file or database holds it, under any key,
-        registered or not -- for example a key of an older plugin version."""
+        registered or not, for example a key of an older plugin version."""
         for registered, props in cls._schema.items():
             if key in props.get("aliases", []):
                 key = registered
@@ -329,7 +329,7 @@ class Settings:
         return self._set(key, list(value), resource, "array")
 
 
-# ----------------------------------------------------------------------------------------- background tasks
+# Background tasks
 
 
 class BackgroundTask:
@@ -392,7 +392,7 @@ class BackgroundTaskThread(BackgroundTask):
         return None
 
 
-# ----------------------------------------------------------------------------------------- interaction
+# Interaction
 
 
 def core_ui_enabled() -> bool:
@@ -436,7 +436,7 @@ def show_plain_text_report(title: str, contents: str) -> None:
     REPORTS.append((None, title, contents, contents))
 
 
-# ----------------------------------------------------------------------------------------- names and types
+# Names and types
 
 
 class QualifiedName:

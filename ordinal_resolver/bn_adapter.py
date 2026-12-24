@@ -193,7 +193,7 @@ class Outcome:
     cancelled: bool = False
 
 
-# ---------------------------------------------------------------------------------------------- one task per view
+# One task per view
 
 _BUSY_LOCK = threading.Lock()
 _BUSY: Dict[Tuple[str, Any], str] = {}
@@ -255,7 +255,7 @@ def _task_hooks_of(bv: Any) -> Tuple[_StopHook, _ProgressHook]:
         return _HOOKS.get(_view_key(bv), (None, None))
 
 
-# ---------------------------------------------------------------------------------------------- reading the view
+# Reading the view
 
 
 def view_arch(bv: Any) -> str:
@@ -566,7 +566,7 @@ def placeholder_modules(bv: Any) -> List[str]:
     return modules_of([vs.info for vs in collect_import_symbols(bv)])
 
 
-# ---------------------------------------------------------------------------------------------- ordinal maps
+# Ordinal maps
 
 
 def _base_name(name: str) -> str:
@@ -1008,7 +1008,7 @@ def load_maps(bv: Any, modules: Sequence[str], options: Options, dll_path: Optio
     """Ordinal maps for ``modules``.
 
     Earlier sources win: the chosen file, map files, and a DLL for each
-    module (a project file backing the import, then -- when enabled -- the
+    module (a project file backing the import, then, when enabled, the
     analysed file's directory and project, then the DLL search paths).  No
     maps are bundled.  A DLL whose architecture differs from the view's is
     skipped.  Module aliases and ordinal-only exports forwarded by ordinal are
@@ -1172,7 +1172,7 @@ def _resolve_forwarders(sources: MapSources, pending: List[Tuple[str, int, Forwa
                                     f"target module's map")
 
 
-# ---------------------------------------------------------------------------------------------- applying
+# Applying
 
 
 @contextmanager
@@ -1274,7 +1274,7 @@ def _platform_libraries(bv: Any, module: str, file_names: Sequence[str]) -> List
 def _library_type(bv: Any, name: str, module: str, file_names: Sequence[str] = (),
                   attached_now: Optional[List[str]] = None) -> Tuple[Any, Any]:
     """(type, type library) that defines ``name``: the module's attached library first, then any attached
-    one, then -- attaching it -- a platform library for the module that the view does not use yet.
+    one, then a platform library for the module that the view does not use yet (which is then attached).
 
     The name of every library attached here is appended to ``attached_now``.
     """
@@ -1840,7 +1840,7 @@ def resolve_view(bv: Any, options: Options, *, dll_path: Optional[str] = None, d
     return Outcome(plan, sources, applied, already)
 
 
-# ---------------------------------------------------------------------------------------------- reverting
+# Reverting
 
 
 def _find_symbol(bv: Any, kind: str, address: int, namespace: str, raw: Optional[str], *,
@@ -2007,7 +2007,7 @@ def revert(bv: Any, *, should_stop: Optional[Callable[[], bool]] = None,
     return result
 
 
-# ---------------------------------------------------------------------------------------------- map export
+# Map export
 
 
 @dataclass(frozen=True)

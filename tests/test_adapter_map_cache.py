@@ -27,7 +27,7 @@ def save(path, module, ordinals, candidates=None):
     return str(path)
 
 
-# ------------------------------------------------------------------ choosing the files of a large directory
+# Choosing the files of a large directory
 
 
 def test_source_module_names():
@@ -102,7 +102,7 @@ def test_precedence_inside_a_directory_stays_in_sorted_order(tmp_path, monkeypat
     assert [(c.kept, c.other) for c in sources.conflicts] == [("FromUpperA", "FromWs")]
 
 
-# ------------------------------------------------------------------ candidate conflicts through load_maps
+# Candidate conflicts through load_maps
 
 
 def test_differing_candidate_lists_of_two_map_files_are_reported(tmp_path):
@@ -114,7 +114,7 @@ def test_differing_candidate_lists_of_two_map_files_are_reported(tmp_path):
     assert sources.maps.candidates("mfc42", 5) == ("A", "B")
 
 
-# ------------------------------------------------------------------ the cache of parsed map sources
+# The cache of parsed map sources
 
 
 class CountingLoader:
@@ -240,7 +240,7 @@ def test_a_source_parsed_twice_at_once_is_counted_once(tmp_path, monkeypatch):
     assert len(adapter._SOURCE_CACHE) == 1 and adapter._SOURCE_CACHE_SIZE["entries"] == 2
 
 
-# ------------------------------------------------------------------ regressions
+# Regressions
 
 
 def test_verify_only_module_files_survive_the_cap(tmp_path, monkeypatch):

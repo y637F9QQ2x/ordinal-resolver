@@ -19,7 +19,7 @@ def thunks(data, **kwargs):
     return [(t.module, t.iat_rva, t.ordinal, t.delayed) for t in parse_import_table(data, **kwargs).thunks]
 
 
-# ------------------------------------------------------------------ normal imports
+# Normal imports
 
 
 @pytest.mark.parametrize("pe32_plus", [False, True])
@@ -65,7 +65,7 @@ def test_image_layout():
         parse_import_table(built.data, layout="mapped")
 
 
-# ------------------------------------------------------------------ delay-load imports
+# Delay-load imports
 
 
 def test_delay_load_imports():
@@ -92,7 +92,7 @@ def test_damaged_delay_load_descriptors_are_skipped():
     assert "delay-load IAT or name table missing" in parse_import_table(bytes(blob)).warnings[0]
 
 
-# ------------------------------------------------------------------ damaged import tables
+# Damaged import tables
 
 
 def test_reserved_bits_in_an_ordinal_thunk_skip_the_entry():
@@ -270,7 +270,7 @@ def _lookup_table(built):
     return rva_to_file_offset(struct.unpack_from("<I", built.data, descriptor)[0])
 
 
-# ------------------------------------------------------------------ real Windows files (known answers)
+# Real Windows files (known answers)
 
 
 # Opt-in: these read the host's own Windows files (System32/SysWOW64, the installed SDK), whose builds

@@ -222,7 +222,7 @@ def tables_from_import_library(data: BytesLike, source: str = "",
             for (module, arch), entries in sorted(grouped.items())]
 
 
-# ---------------------------------------------------------------------------------------------- .def files
+# .def files
 
 _DEF_SECTIONS = frozenset({"LIBRARY", "NAME", "EXPORTS", "IMPORTS", "DESCRIPTION", "STACKSIZE", "HEAPSIZE",
                            "SECTIONS", "SEGMENTS", "STUB", "VERSION", "CODE", "DATA"})

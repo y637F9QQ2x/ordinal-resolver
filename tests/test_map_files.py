@@ -22,7 +22,7 @@ def _document():
     ], "unit test")
 
 
-# ------------------------------------------------------------------ files
+# Files
 
 
 @pytest.mark.parametrize("name,compressed", [("map.json", False), ("map.json.gz", True), ("MAP.JSON.GZ", True)])
@@ -130,7 +130,7 @@ def test_read_limited_rejects_an_oversize_file_before_reading_it(tmp_path, monke
     assert read_limited(path, 4096) == b"x" * 4096 and reads == [4097]
 
 
-# ------------------------------------------------------------------ map sources
+# Map sources
 
 
 def test_map_documents(tmp_path):
@@ -181,7 +181,7 @@ def test_size_limits(tmp_path, monkeypatch):
         load_map_source(tmp_path / "missing.json")
 
 
-# ------------------------------------------------------------------ nothing is bundled
+# Nothing is bundled
 
 
 def test_no_ordinal_maps_ship_with_the_plugin():

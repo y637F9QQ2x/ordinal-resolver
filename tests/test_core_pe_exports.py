@@ -533,7 +533,7 @@ class Patch:
         return self
 
 
-# ------------------------------------------------------------------ real Windows DLLs (known answers)
+# Real Windows DLLs (known answers)
 
 # Opt-in: these read the host's own Windows files (System32/SysWOW64, the installed SDK), whose builds
 # differ between machines and CI runners. Set ORDINAL_RESOLVER_REAL_BINARIES=1 to run them.

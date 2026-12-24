@@ -42,7 +42,7 @@ def legacy_view(bv, **parts):
     return bv
 
 
-# ------------------------------------------------------------------ types for mangled names
+# Types for mangled names
 
 
 def test_mangled_imports_get_their_demangled_type():
@@ -80,7 +80,7 @@ def test_prefixed_names_that_do_not_demangle_stay_raw(monkeypatch):
     assert thunk.short_name == thunk.raw_name == "j_" + MFC
 
 
-# ------------------------------------------------------------------ type libraries
+# Type libraries
 
 
 def test_type_library_from_an_api_returning_a_pair(monkeypatch):
@@ -195,7 +195,7 @@ def test_unreadable_type_library_list():
     assert adapter._library_type(View(), "socket", "ws2_32") == (None, None)
 
 
-# ------------------------------------------------------------------ restoring data variables
+# Restoring data variables
 
 
 def test_revert_puts_the_loaders_data_variable_back():
@@ -275,7 +275,7 @@ def test_previous_type_cache_is_bounded(monkeypatch):
     assert len(adapter._PREVIOUS_TYPES) == 1
 
 
-# ------------------------------------------------------------------ records
+# Records
 
 
 def test_records_are_replaced_not_duplicated():
@@ -302,7 +302,7 @@ def test_a_rerun_over_a_still_typed_slot_keeps_the_original_type_record():
     assert str(bv.get_data_var_at(IAT).type) == "void*"
 
 
-# ------------------------------------------------------------------ external locations
+# External locations
 
 
 def with_location(bv, key="symbol"):
@@ -410,7 +410,7 @@ def test_external_locations_name_the_library_of_extern_symbols():
     assert adapter._external_library_mapping(bv) == {}
 
 
-# ------------------------------------------------------------------ tags
+# Tags
 
 
 def test_unresolved_imports_are_tagged_and_retagged():
@@ -551,7 +551,7 @@ def test_imports_without_an_address_are_not_tagged():
     assert outcome.applied.tagged == 0 and len(outcome.plan.unresolved) == 1
 
 
-# ------------------------------------------------------------------ verifying names Binary Ninja assigned
+# Verifying names Binary Ninja assigned
 
 
 def by_ordinal_view(name, ordinal, size=4, *, slot=None, namespace="WS2_32", symbol_ordinal=None, **importer):
@@ -820,7 +820,7 @@ def test_import_by_ordinal_detection_survives_odd_views():
     assert adapter._address_size(nothing) == 0 and adapter._imports_by_ordinal(nothing, IAT, 1) is False
 
 
-# ------------------------------------------------------------------ folded code
+# Folded code
 
 
 def folded_map(tmp_path):
@@ -845,7 +845,7 @@ def test_folded_ordinals_can_take_the_first_candidate(tmp_path):
     assert bv.get_comment_at(IAT).startswith(COMMENT_PREFIX)
 
 
-# ------------------------------------------------------------------ the busy guard
+# The busy guard
 
 
 def test_busy_guard():
@@ -873,7 +873,7 @@ def test_view_keys():
     assert adapter._view_key(bare) == ("object", id(bare))
 
 
-# ------------------------------------------------------------------ exporting with a PDB, import libraries, .def
+# Exporting with a PDB, import libraries, .def
 
 
 def vendor(tmp_path, age=1):
@@ -1028,7 +1028,7 @@ def test_unnamed_exports_count():
     assert struct.calcsize("<I") == 4
 
 
-# ------------------------------------------------------------------ the versioned per-view state
+# The versioned per-view state
 
 
 def logged(text):

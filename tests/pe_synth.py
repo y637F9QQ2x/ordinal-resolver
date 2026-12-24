@@ -82,7 +82,7 @@ def build_pe(exports: Iterable[Export] = (), *, dll_name: Optional[str] = "synth
     text_raw_size = _align(len(text), file_alignment)
     edata_rva = _align(TEXT_RVA + len(text), section_alignment)
 
-    # ---- export data, laid out from edata_rva
+    # Export data, laid out from edata_rva
     eat = [0] * count
     name_entries: List[Tuple[bytes, int]] = []
     forwarders: Dict[int, bytes] = {}
@@ -150,7 +150,7 @@ def build_pe(exports: Iterable[Export] = (), *, dll_name: Optional[str] = "synth
     edata_virtual = len(blob) + edata_virtual_padding
     size_of_image = _align(edata_rva + max(edata_virtual, 1), section_alignment)
 
-    # ---- headers
+    # Headers
     headers = bytearray(size_of_headers)
     headers[0:2] = b"MZ"
     struct.pack_into("<I", headers, 0x3C, e_lfanew)
@@ -238,7 +238,7 @@ def expected_entries(exports: Sequence[Export], base: int) -> List[Tuple[Optiona
     return rows
 
 
-# ------------------------------------------------------------------ images that import (import tables)
+# Images that import (import tables)
 
 
 @dataclass(frozen=True)

@@ -236,7 +236,7 @@ def test_fuzzed_libraries_raise_only_parse_errors():
         assert all(t.module and t.arch for t in tables)
 
 
-# ------------------------------------------------------------------ module-definition files
+# Module-definition files
 
 DEF = b"""; vendor SDK
 LIBRARY "Contoso.Widgets.dll" BASE=0x10000000
@@ -318,7 +318,7 @@ def test_def_line_cap(monkeypatch):
         parse_def(b"EXPORTS\n a @1\n b @2\n c @3\n")
 
 
-# ------------------------------------------------------------------ the raw import-object reader
+# The raw import-object reader
 
 
 def test_ordinal_imports_lists_each_name_once_in_archive_order():

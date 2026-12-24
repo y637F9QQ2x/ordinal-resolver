@@ -23,7 +23,7 @@ def state_part(bv, part):
     return state[part]
 
 
-# ------------------------------------------------------------------ reading the view
+# Reading the view
 
 
 def test_collect_import_symbols():
@@ -92,7 +92,7 @@ def test_view_arch(arch, platform, expected):
     assert adapter.view_arch(bv) == expected
 
 
-# ------------------------------------------------------------------ resolving
+# Resolving
 
 
 def test_resolve_renames_iat_and_extern_symbols_with_a_map_file():
@@ -393,7 +393,7 @@ def test_demangling_needs_a_platform_or_architecture():
     assert adapter._demangled_names(bv, "?F@@YAXXZ") == ("?F@@YAXXZ", "?F@@YAXXZ")
 
 
-# ------------------------------------------------------------------ reverting
+# Reverting
 
 
 def test_revert_restores_placeholders_types_and_comments():
@@ -448,7 +448,7 @@ def test_revert_tolerates_damaged_records(stored):
     assert result.restored == 0 and result.errors == []
 
 
-# ------------------------------------------------------------------ maps from files and DLLs
+# Maps from files and DLLs
 
 
 def write_dll(path, exports, dll_name, **kwargs):

@@ -35,7 +35,7 @@ def stop_after(count):
     return should_stop
 
 
-# ------------------------------------------------------------------ revert: cancellation between records
+# Revert: cancellation between records
 
 
 def test_revert_cancelled_before_the_first_record_changes_nothing():
@@ -128,7 +128,7 @@ def test_cancelled_revert_reports():
     assert "Cancelled after 0 of 6" in revert_text(nothing) and "Nothing to revert" not in revert_text(nothing)
 
 
-# ------------------------------------------------------------------ the plugin's revert task
+# The plugin's revert task
 
 
 @pytest.fixture
@@ -165,7 +165,7 @@ def test_the_revert_task_shows_progress(registered):
     assert "Ordinal Resolver: reverting 6 of 6 rename(s)" in task.progress_history
 
 
-# ------------------------------------------------------------------ export progress
+# Export progress
 
 
 def test_export_reports_each_step(tmp_path):
@@ -196,7 +196,7 @@ def test_the_export_task_shows_progress(registered, tmp_path):
     assert task.progress_history[-2:] == ["Ordinal Resolver: reading net.dll", "Ordinal Resolver: writing net.json.gz"]
 
 
-# ------------------------------------------------------------------ the import tables could not be read
+# The import tables could not be read
 
 
 NOTE = ("; imports by ordinal were recognised only from IAT slots without a relocation, so names Binary Ninja "

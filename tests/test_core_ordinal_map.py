@@ -26,7 +26,7 @@ from ordinal_resolver.core.ordinal_map import (
 from pe_synth import IMAGE_FILE_MACHINE_AMD64, Export, build_pe, named
 
 
-# ------------------------------------------------------------------ OrdinalMap
+# OrdinalMap
 
 
 def test_ordinal_map_normalises_module_keys():
@@ -81,7 +81,7 @@ def test_ordinal_map_merge_precedence():
     assert first.update_from(second) == 1
 
 
-# ------------------------------------------------------------------ MapTable / MapDocument
+# MapTable / MapDocument
 
 
 def test_map_table_create_normalises_and_sorts():
@@ -144,7 +144,7 @@ def test_document_merge_prefers_self():
     assert [t.source for t in merged.tables] == ["", "n-src"]
 
 
-# ------------------------------------------------------------------ encoding round trips
+# Encoding round trips
 
 
 def test_encode_known_answer():
@@ -328,7 +328,7 @@ def test_huge_integers_are_rejected_as_parse_errors():
         decode_document(blob)
 
 
-# ------------------------------------------------------------------ gzip
+# Gzip
 
 
 def test_gunzip_limits():
@@ -353,7 +353,7 @@ def test_compress_is_deterministic_and_gzip_compatible():
     assert compress(data)[4:8] == b"\0\0\0\0"  # mtime field is zero
 
 
-# ------------------------------------------------------------------ PE-derived maps
+# PE-derived maps
 
 
 def test_build_from_pe():
