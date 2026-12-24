@@ -376,7 +376,8 @@ a stand-in for its Python API (`tests/fake_binaryninja`). The default run uses
 synthetic data only: PE images, import libraries and program databases built
 by the tests (`tests/pe_synth.py`, `tests/pdb_synth.py`), and a small ordinal
 map that the tests write (`tests/sample_maps.py`). Seeded fuzz tests feed
-malformed input to the export-table, import-library, `.def` and PDB readers.
+malformed input to the export-table, import-library, `.def` and PDB readers
+and check that each one raises only a parse error.
 Opt-in tests compare the export and import parsers with `pefile` on the DLLs
 and programs of the machine they run on, within the safety limits that
 pefile applies by design. Tests that read the host's own Windows files
@@ -384,10 +385,10 @@ pefile applies by design. Tests that read the host's own Windows files
 `ORDINAL_RESOLVER_REAL_BINARIES=1`, because those builds differ from one
 machine to the next. Tests that need installed Windows DLLs, the Windows SDK,
 `pefile` or the Binary Ninja API sources are skipped when those are missing.
-The core package
-(`ordinal_resolver/core`) uses only the standard library, does not import
-`binaryninja` and reads no files; `ordinal_resolver/map_files.py` reads and
-writes the map files. The coverage report fails below 90 % for the core.
+The core package (`ordinal_resolver/core`) uses only the standard library, does
+not import `binaryninja` and reads no files; `ordinal_resolver/map_files.py`
+reads and writes the map files. The coverage report fails below 90 % for
+the core.
 
 Opt-in tests, skipped by default:
 
